@@ -6,9 +6,13 @@
 //!
 //! The dialects of ngspice, PSpice, LTspice and HSPICE read alike down to the element lines;
 //! [`Dialect`] tells which one a file uses.
+//!
+//! [`Library::read`] and [`Library::to_bytes`] keep the encoding of a file; [`decode`] is for
+//! callers that only want its text.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
+use std::slice::from_ref;
 
 use serde::{Deserialize, Serialize};
 
@@ -33,7 +37,8 @@ pub struct Model {
     pub kind: ModelKind,
     /// Nodes in order: a subcircuit's own, or those of the device a `.model` is for.
     pub nodes: Vec<String>,
-    /// A subcircuit's parameters with their defaults, or a `.model`'s parameters.
+    /// A subcircuit's parameters with their defaults, or a `.model`'s parameters. The nodes
+    /// after PSpice's `OPTIONAL:` are neither here nor in `nodes`.
     pub params: Vec<(String, String)>,
     /// The comment lines just above and, for a subcircuit, just below its first line.
     pub comment: String,
@@ -42,7 +47,8 @@ pub struct Model {
     /// The subcircuit it is inside of.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
-    /// Models, subcircuits it uses that the file does not have.
+    /// Models, subcircuits it uses that the file does not have. Those of the models inside are
+    /// here too, through [`MAX_NESTING`] levels and always in the outermost.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<String>,
 }
@@ -82,12 +88,130 @@ pub struct Remark {
     pub message: String,
 }
 
+/// How a model file is encoded. Its code is ASCII, but values (`10µ`) and comments may not be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Encoding {
+    /// UTF-8, with or without a byte-order mark.
+    #[default]
+    Utf8,
+    /// UTF-16, low byte first. LTspice XVII writes it.
+    Utf16Le,
+    /// UTF-16, high byte first.
+    Utf16Be,
+    /// Windows-1252, and with it Latin-1: any bytes that are not one of the others.
+    Windows1252,
+}
+
+/// The characters of Windows-1252 from 0x80 to 0x9F; all others are their own number. The five
+/// bytes it leaves open stand for themselves, so no byte is lost.
+const WINDOWS_1252: [char; 32] = [
+    '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
+    '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+];
+
+/// The byte-order mark as a character.
+const MARK: char = '\u{feff}';
+
+impl Encoding {
+    /// The encoding of a file. UTF-16 is known by its mark, or by two leading ASCII characters.
+    pub fn of(bytes: &[u8]) -> Self {
+        let wide = match bytes {
+            [0xff, 0xfe, ..] | [1..=255, 0, 1..=255, 0, ..] => Some(Self::Utf16Le),
+            [0xfe, 0xff, ..] | [0, 1..=255, 0, 1..=255, ..] => Some(Self::Utf16Be),
+            _ => None,
+        };
+        match wide {
+            Some(wide) if utf16(bytes, wide == Self::Utf16Le).is_some() => wide,
+            _ if std::str::from_utf8(bytes).is_ok() => Self::Utf8,
+            _ => Self::Windows1252,
+        }
+    }
+
+    /// The text of a file, its encoding, and with the byte-order mark if there is one.
+    fn read(bytes: &[u8]) -> (String, Self) {
+        let this = Self::of(bytes);
+        let text = match this {
+            Self::Utf8 => std::str::from_utf8(bytes).ok().map(str::to_owned),
+            Self::Utf16Le => utf16(bytes, true),
+            Self::Utf16Be => utf16(bytes, false),
+            Self::Windows1252 => None,
+        };
+        let text = text.unwrap_or_else(|| {
+            let char = |b: &u8| match b {
+                0x80..=0x9f => WINDOWS_1252[usize::from(b - 0x80)],
+                b => char::from(*b),
+            };
+            bytes.iter().map(char).collect()
+        });
+        (text, this)
+    }
+
+    /// The bytes of `text` in this encoding.
+    ///
+    /// # Errors
+    /// When Windows-1252 does not have a character of the text.
+    pub fn encode(self, text: &str) -> Result<Vec<u8>, Error> {
+        Ok(match self {
+            Self::Utf8 => text.as_bytes().to_vec(),
+            Self::Utf16Le => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            Self::Utf16Be => text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+            Self::Windows1252 => {
+                let byte = |c: char| {
+                    let special = WINDOWS_1252.iter().position(|w| *w == c);
+                    let code = special.map_or(c as usize, |i| i + 0x80);
+                    u8::try_from(code).map_err(|_| {
+                        Error::Invalid(format!(
+                            "the file is in Windows-1252, which does not have {c:?}"
+                        ))
+                    })
+                };
+                text.chars().map(byte).collect::<Result<_, _>>()?
+            }
+        })
+    }
+}
+
+/// UTF-16 as text, or `None` when it is not valid.
+fn utf16(bytes: &[u8], little: bool) -> Option<String> {
+    let (units, rest) = bytes.as_chunks::<2>();
+    let unit = |b: &[u8; 2]| {
+        if little {
+            u16::from_le_bytes(*b)
+        } else {
+            u16::from_be_bytes(*b)
+        }
+    };
+    let text = char::decode_utf16(units.iter().map(unit)).collect::<Result<_, _>>();
+    text.ok().filter(|_| rest.is_empty())
+}
+
+/// The text of a model file in any [`Encoding`], without a byte-order mark. No byte is lost:
+/// what is neither UTF-8 nor UTF-16 is taken for Windows-1252.
+pub fn decode(bytes: &[u8]) -> String {
+    let (text, _) = Encoding::read(bytes);
+    match text.strip_prefix(MARK) {
+        Some(rest) => rest.to_owned(),
+        None => text,
+    }
+}
+
+/// Through how many levels of nested subcircuits a missing name is passed up, besides to the
+/// outermost: without a limit the lists of a deeply nested file grow with its size squared.
+pub const MAX_NESTING: usize = 64;
+
 /// A line with its continuations joined.
 #[derive(Debug, Clone)]
 struct Line {
     /// First and last line of the file, from 0.
     span: (usize, usize),
     text: String,
+    /// Where each part of `text` starts, in it and in the file, and its length.
+    parts: Vec<(usize, usize, usize)>,
+    /// The model it defines, by its place in the list.
+    model: Option<usize>,
+    /// The library section it is in, by its place in the list.
+    section: Option<usize>,
 }
 
 impl Line {
@@ -101,19 +225,64 @@ impl Line {
             .first()
             .map_or_else(String::new, |w| w.to_lowercase())
     }
+
+    /// Where a word of `text` is in the file; `None` when it goes over several lines.
+    fn place(&self, word: &str) -> Option<Range<usize>> {
+        let at = offset(&self.text, word);
+        let part = self.parts.partition_point(|p| p.0 <= at).checked_sub(1)?;
+        let (start, file, len) = self.parts[part];
+        let from = file + (at - start);
+        (at + word.len() <= start + len).then(|| from..from + word.len())
+    }
+}
+
+/// Where `part`, a slice of `whole`, starts in it.
+fn offset(whole: &str, part: &str) -> usize {
+    part.as_ptr() as usize - whole.as_ptr() as usize
+}
+
+/// What the file says about a model beyond what [`Model`] tells.
+#[derive(Debug, Clone, Default)]
+struct Scope {
+    /// The subcircuit it is inside of.
+    parent: Option<usize>,
+    /// The library section it is in.
+    section: Option<usize>,
+    /// The last of the models inside, or itself.
+    last: usize,
+    /// PSpice's nodes after `OPTIONAL:`.
+    optional: Vec<String>,
+}
+
+/// A word that names a model.
+#[derive(Debug, Clone)]
+struct Use {
+    /// Line, by its place in the list, and place in its text.
+    line: usize,
+    at: Range<usize>,
+    /// The model it means.
+    model: Option<usize>,
 }
 
 /// A SPICE file.
 #[derive(Debug, Clone)]
 pub struct Library {
     text: String,
+    encoding: Encoding,
     /// Byte range of each line, without its end.
     ranges: Vec<Range<usize>>,
     lines: Vec<Line>,
     models: Vec<Model>,
+    /// One for each of `models`.
+    scopes: Vec<Scope>,
+    /// In file order.
+    uses: Vec<Use>,
+    /// Names of the library sections, `.lib name` to `.endl`.
+    sections: Vec<String>,
 }
 
-/// Splits at blanks and commas outside of braces, quotes and parentheses. `=` stands alone.
+/// Splits at blanks and commas outside of braces, quotes and parentheses. `=` stands alone, and
+/// `PARAMS:` and the like end at their colon.
 fn words(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = None;
@@ -163,7 +332,11 @@ fn words(text: &str) -> Vec<&str> {
                 }
             }
             _ => {
-                start.get_or_insert(i);
+                let s = *start.get_or_insert(i);
+                if c == ':' && depth == 0 && keyword(&text[s..=i]) {
+                    out.push(&text[s..=i]);
+                    start = None;
+                }
             }
         }
     }
@@ -171,6 +344,24 @@ fn words(text: &str) -> Vec<&str> {
         out.push(&text[s..]);
     }
     out
+}
+
+/// Whether all quotes and brackets of a value are closed.
+fn is_closed(value: &str) -> bool {
+    let mut open = Vec::new();
+    let mut quote = None;
+    for c in value.chars() {
+        match (quote, c) {
+            (Some(q), _) => quote = Some(q).filter(|q| *q != c),
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '(') => open.push(')'),
+            (None, '[') => open.push(']'),
+            (None, '{') => open.push('}'),
+            (None, ')' | ']' | '}') if open.pop() != Some(c) => return false,
+            _ => {}
+        }
+    }
+    open.is_empty() && quote.is_none()
 }
 
 /// `name = value` pairs.
@@ -185,21 +376,117 @@ fn pairs(words: &[&str]) -> Vec<(String, String)> {
     out
 }
 
-/// Drops an end-of-line comment: `;` everywhere, `$` after a blank.
-fn uncomment(line: &str) -> &str {
+/// Whether a word starts one of PSpice's lists.
+fn keyword(word: &str) -> bool {
+    ["params:", "optional:", "text:"]
+        .iter()
+        .any(|k| word.eq_ignore_ascii_case(k))
+}
+
+/// How many words come before the parameters.
+fn before_params(words: &[&str]) -> usize {
+    let first = words.iter().position(|w| *w == "=");
+    let end = first.map_or(words.len(), |i| i.saturating_sub(1));
+    let list = words[..end].iter().position(|w| keyword(w) || *w == ":");
+    let end = list.unwrap_or(end);
+    // `PARAMS G=1` and `PARAMS : G=1`.
+    let bare = |w: &str| keyword(&format!("{w}:"));
+    match end.checked_sub(1) {
+        Some(last) if end < words.len() && bare(words[last]) => last,
+        _ => end,
+    }
+}
+
+/// The parameters of a `.subckt` and its optional nodes, from the words after its name.
+fn subcircuit_pairs(words: &[&str]) -> (Vec<(String, String)>, Vec<String>) {
+    let (mut params, mut optional) = (Vec::new(), Vec::new());
+    let mut start = 0;
+    for end in 1..=words.len() {
+        if end < words.len() && !list_starts(words, end) {
+            continue;
+        }
+        let found = pairs(&words[start..end]);
+        if is_optional(words, start) {
+            optional.extend(found.into_iter().map(|p| p.0));
+        } else {
+            params.extend(found);
+        }
+        start = end;
+    }
+    (params, optional)
+}
+
+/// Whether `PARAMS:`, `OPTIONAL:` or `TEXT:` starts at word `i`, with or without a blank before
+/// the colon.
+fn list_starts(words: &[&str], i: usize) -> bool {
+    keyword(words[i]) || words.get(i + 1) == Some(&":") && keyword(&format!("{}:", words[i]))
+}
+
+fn is_optional(words: &[&str], i: usize) -> bool {
+    let is = words.get(i).and_then(|w| w.get(..8));
+    list_starts(words, i) && is.is_some_and(|w| w.eq_ignore_ascii_case("optional"))
+}
+
+/// Drops an end-of-line comment: `;` everywhere, `$` after a blank. PSpice has nodes such as
+/// `$N_0001` and `$G_DPWR`, so a `$` with a name behind it is a comment only at the start of a
+/// line and in an HSPICE file.
+fn uncomment(line: &str, hspice: bool) -> &str {
     let mut depth = 0usize;
-    let mut before = ' ';
+    let mut before = None;
     for (i, c) in line.char_indices() {
         match c {
             '{' => depth += 1,
             '}' => depth = depth.saturating_sub(1),
             ';' if depth == 0 => return &line[..i],
-            '$' if depth == 0 && before.is_whitespace() => return &line[..i],
+            '$' if depth == 0
+                && before.is_none_or(|(_, b): (bool, char)| b.is_whitespace())
+                && (hspice || before.is_none_or(|b| b.0) || !named_after(&line[i + 1..])) =>
+            {
+                return &line[..i];
+            }
             _ => {}
         }
-        before = c;
+        // Whether the line is blank up to here, and the last character.
+        before = Some((before.is_none_or(|b| b.0) && c.is_whitespace(), c));
     }
     line
+}
+
+/// Whether what follows a `$` is a name.
+fn named_after(rest: &str) -> bool {
+    rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+}
+
+/// Byte range of each line without its end, which is `\n`, `\r\n` or a lone `\r`.
+fn line_ranges(text: &str) -> Vec<Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut start = if text.starts_with(MARK) {
+        MARK.len_utf8()
+    } else {
+        0
+    };
+    let mut i = start;
+    while i < bytes.len() {
+        let returns = bytes[i..].iter().take_while(|b| **b == b'\r').count();
+        if bytes.get(i + returns) == Some(&b'\n') {
+            out.push(start..i);
+            i += returns + 1;
+            start = i;
+        } else if returns > 0 {
+            for _ in 0..returns {
+                out.push(start..i);
+                i += 1;
+                start = i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push(start..bytes.len());
+    }
+    out
 }
 
 /// The nodes of the device a `.model` type is for, by the names KiCad has for them, with its
@@ -224,7 +511,8 @@ impl Library {
     /// Reads a SPICE file.
     ///
     /// # Errors
-    /// When the file is binary or encrypted. Anything else reads; [`Self::check`] has the rest.
+    /// When the file is binary. Anything else reads; [`Self::check`] has the rest, also that a
+    /// model is encrypted.
     pub fn parse(text: &str) -> Result<Self, Error> {
         let start = text.get(..text.floor_char_boundary(4096)).unwrap_or(text);
         if start.contains('\0') || start.starts_with("<Binary File>") {
@@ -232,25 +520,49 @@ impl Library {
                 "this is a binary file, not SPICE text".to_owned(),
             ));
         }
-        let mut ranges = Vec::new();
-        let mut at = 0;
-        for line in text.split_inclusive('\n') {
-            let end = at + line.trim_end_matches(['\n', '\r']).len();
-            ranges.push(at..end);
-            at += line.len();
-        }
         let mut library = Self {
             text: text.to_owned(),
-            ranges,
+            encoding: Encoding::Utf8,
+            ranges: line_ranges(text),
             lines: Vec::new(),
             models: Vec::new(),
+            scopes: Vec::new(),
+            uses: Vec::new(),
+            sections: Vec::new(),
         };
         library.join();
+        library.find_sections();
         library.find_models();
+        library.find_uses();
         Ok(library)
     }
 
-    /// The file's text.
+    /// Reads a SPICE file in any [`Encoding`]. [`Self::to_bytes`] gives it back in the same.
+    ///
+    /// # Errors
+    /// As [`Self::parse`].
+    pub fn read(bytes: &[u8]) -> Result<Self, Error> {
+        let (text, encoding) = Encoding::read(bytes);
+        Ok(Self {
+            encoding,
+            ..Self::parse(&text)?
+        })
+    }
+
+    /// The file in the encoding it was read in. Bytes that no edit touched are as they were.
+    ///
+    /// # Errors
+    /// When an edit brought a character that the encoding does not have.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
+        self.encoding.encode(&self.text)
+    }
+
+    /// The encoding of the file.
+    pub fn encoding(&self) -> Encoding {
+        self.encoding
+    }
+
+    /// The file's text, with its byte-order mark if it has one.
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -279,7 +591,7 @@ impl Library {
                 let word = *l.words().get(1)?;
                 let path = word.trim_matches(['"', '\'']);
                 // `.lib tt` opens a section of this file.
-                (word != path || path.contains(['.', '/', '\\'])).then(|| path.to_owned())
+                (!is_section(word)).then(|| path.to_owned())
             })
             .collect()
     }
@@ -288,8 +600,18 @@ impl Library {
         &self.text[self.ranges[line].clone()]
     }
 
+    /// Whether the file has HSPICE's sections, in which `$` starts a comment also without a blank
+    /// behind it.
+    fn is_hspice(&self) -> bool {
+        (0..self.ranges.len()).any(|i| {
+            let first = self.raw(i).split_whitespace().next();
+            first.is_some_and(|w| w.eq_ignore_ascii_case(".endl"))
+        })
+    }
+
     /// Joins continuation lines and drops comments.
     fn join(&mut self) {
+        let hspice = self.is_hspice();
         let mut lines: Vec<Line> = Vec::new();
         for i in 0..self.ranges.len() {
             let raw = self.raw(i);
@@ -297,19 +619,58 @@ impl Library {
             if text.is_empty() || text.starts_with('*') {
                 continue;
             }
-            let text = uncomment(text).trim_end();
+            let at = self.ranges[i].end - text.len();
+            let text = uncomment(text, hspice).trim_end();
             if let Some(more) = text.strip_prefix('+')
                 && let Some(last) = lines.last_mut()
             {
                 last.text.push(' ');
+                last.parts.push((last.text.len(), at + 1, more.len()));
                 last.text.push_str(more);
                 last.span.1 = i;
             } else if !text.is_empty() {
-                let text = text.to_owned();
-                lines.push(Line { span: (i, i), text });
+                lines.push(Line {
+                    span: (i, i),
+                    text: text.to_owned(),
+                    parts: vec![(0, at, text.len())],
+                    model: None,
+                    section: None,
+                });
             }
         }
         self.lines = lines;
+    }
+
+    /// Finds the sections: `.lib name` with an `.endl` of its own.
+    fn find_sections(&mut self) {
+        let mut names: Vec<String> = Vec::new();
+        let mut known: HashMap<String, usize> = HashMap::new();
+        let mut open: Option<(usize, String)> = None;
+        for i in 0..self.lines.len() {
+            let words = self.lines[i].words();
+            match self.lines[i].head().as_str() {
+                ".lib" => {
+                    open = match words.as_slice() {
+                        [_, name] if is_section(name) => Some((i, (*name).to_owned())),
+                        // `.lib 'file' tt` inside a section takes in another one.
+                        _ => open,
+                    };
+                }
+                ".endl" => {
+                    if let Some((first, name)) = open.take() {
+                        let id = *known.entry(name.to_ascii_lowercase()).or_insert_with(|| {
+                            names.push(name);
+                            names.len() - 1
+                        });
+                        for line in &mut self.lines[first..=i] {
+                            line.section = Some(id);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.sections = names;
     }
 
     fn comment_line(&self, line: usize) -> Option<String> {
@@ -338,145 +699,214 @@ impl Library {
 
     fn find_models(&mut self) {
         let mut models: Vec<Model> = Vec::new();
+        let mut scopes: Vec<Scope> = Vec::new();
+        let mut defines: Vec<Option<usize>> = vec![None; self.lines.len()];
         let mut open: Vec<usize> = Vec::new();
-        for line in &self.lines {
+        let mut first: HashMap<String, usize> = HashMap::new();
+        for (at, line) in self.lines.iter().enumerate() {
             let words = line.words();
-            let parent = open.last().map(|i| models[*i].name.clone());
             let lines = (line.span.0 + 1, line.span.1 + 1);
-            match line.head().as_str() {
+            let (kind, nodes, params, optional) = match line.head().as_str() {
                 ".subckt" if words.len() > 1 => {
                     let rest = &words[2..];
                     // Nodes end at `PARAMS:`, `OPTIONAL:` or the name of the first parameter.
-                    let end = rest
-                        .iter()
-                        .position(|w| w.ends_with(':'))
-                        .or_else(|| rest.iter().position(|w| *w == "=").map(|i| i - i.min(1)))
-                        .unwrap_or(rest.len());
-                    open.push(models.len());
-                    models.push(Model {
-                        name: words[1].to_owned(),
-                        kind: ModelKind::Subcircuit,
-                        nodes: rest[..end].iter().map(|w| (*w).to_owned()).collect(),
-                        params: pairs(rest),
-                        comment: self.comment(line.span.0, line.span.1, true),
-                        lines,
-                        parent,
-                        missing: Vec::new(),
-                    });
-                }
-                ".ends" => {
-                    if let Some(i) = open.pop() {
-                        models[i].lines.1 = lines.1;
-                    }
+                    let end = before_params(rest);
+                    let end = rest[..end].iter().position(|w| w.ends_with(':'));
+                    let end = end.unwrap_or_else(|| before_params(rest));
+                    let nodes = rest[..end].iter().map(|w| (*w).to_owned()).collect();
+                    let (params, optional) = subcircuit_pairs(rest);
+                    (ModelKind::Subcircuit, nodes, params, optional)
                 }
                 ".model" if words.len() > 2 => {
-                    let base = a_kind_of(&words);
-                    let kind = match base {
+                    let kind = match a_kind_of(&words) {
                         None => words[2].to_ascii_uppercase(),
                         Some((name, at)) => {
                             let own = words.get(at).filter(|w| device(w).is_some());
-                            let theirs = models
-                                .iter()
-                                .find(|m| m.name.eq_ignore_ascii_case(name))
-                                .and_then(|m| match &m.kind {
+                            let theirs = first.get(&name.to_ascii_lowercase()).and_then(|i| {
+                                match &models[*i].kind {
                                     ModelKind::Model(kind) => Some(kind.clone()),
                                     ModelKind::Subcircuit => None,
-                                });
+                                }
+                            });
                             own.map(|w| w.to_ascii_uppercase())
                                 .or(theirs)
                                 .unwrap_or_default()
                         }
                     };
                     let nodes = device(&kind).map_or(&[][..], |d| d.1);
-                    models.push(Model {
-                        name: words[1].to_owned(),
-                        kind: ModelKind::Model(kind),
-                        nodes: nodes.iter().map(|n| (*n).to_owned()).collect(),
-                        params: pairs(&words[3..]),
-                        comment: self.comment(line.span.0, line.span.1, false),
-                        lines,
-                        parent,
-                        missing: Vec::new(),
-                    });
+                    let nodes = nodes.iter().map(|n| (*n).to_owned()).collect();
+                    let params = pairs(&words[3..]);
+                    (ModelKind::Model(kind), nodes, params, Vec::new())
                 }
-                _ => {}
+                ".ends" => {
+                    if let Some(i) = open.pop() {
+                        models[i].lines.1 = lines.1;
+                        scopes[i].last = models.len() - 1;
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            let id = models.len();
+            let below = kind == ModelKind::Subcircuit;
+            let parent = open.last().copied();
+            first.entry(words[1].to_ascii_lowercase()).or_insert(id);
+            defines[at] = Some(id);
+            scopes.push(Scope {
+                parent,
+                section: line.section,
+                last: id,
+                optional,
+            });
+            if below {
+                open.push(id);
             }
+            models.push(Model {
+                name: words[1].to_owned(),
+                kind,
+                nodes,
+                params,
+                comment: self.comment(line.span.0, line.span.1, below),
+                lines,
+                parent: parent.map(|i| models[i].name.clone()),
+                missing: Vec::new(),
+            });
+        }
+        for (line, model) in self.lines.iter_mut().zip(defines) {
+            line.model = model;
         }
         self.models = models;
-        for i in 0..self.models.len() {
-            let mut missing: Vec<String> = Vec::new();
-            for name in self.uses(&self.models[i]) {
-                if self.visible(&name, &self.models[i]).is_none() && !missing.contains(&name) {
-                    missing.push(name);
-                }
-            }
-            self.models[i].missing = missing;
-        }
+        self.scopes = scopes;
     }
 
-    /// The lines inside a model, its first and last included.
-    fn body(&self, model: &Model) -> impl Iterator<Item = &Line> {
-        let (first, last) = model.lines;
-        self.lines
+    /// Finds what each line uses, and names what is missing.
+    fn find_uses(&mut self) {
+        let mut names = Names::new(&self.models, &self.scopes);
+        let mut params: HashSet<String> = HashSet::new();
+        for m in self
+            .models
             .iter()
-            .filter(move |l| l.span.0 + 1 >= first && l.span.1 < last)
-    }
-
-    /// The model `name` as the inside of `from` sees it.
-    fn visible(&self, name: &str, from: &Model) -> Option<&Model> {
-        self.models.iter().find(|m| {
-            m.name.eq_ignore_ascii_case(name)
-                && (m.parent.is_none()
-                    || m.lines.0 >= from.lines.0 && m.lines.1 <= from.lines.1
-                    || m.parent.as_deref() == from.parent.as_deref())
-        })
-    }
-
-    /// Names of the models a model's lines refer to.
-    fn uses(&self, model: &Model) -> Vec<String> {
-        let mut out = Vec::new();
-        for line in self.body(model) {
-            let words = line.words();
-            let head = line.head();
-            if head == ".model" {
-                out.extend(a_kind_of(&words).map(|(name, _)| name.to_owned()));
+            .filter(|m| m.kind == ModelKind::Subcircuit)
+        {
+            params.extend(m.params.iter().map(|p| p.0.to_ascii_lowercase()));
+        }
+        for line in self.lines.iter().filter(|l| is_param(&l.head())) {
+            let found = pairs(&line.words());
+            params.extend(found.into_iter().map(|p| p.0.to_ascii_lowercase()));
+        }
+        let mut uses = Vec::new();
+        let mut missing: Vec<(usize, String)> = Vec::new();
+        let mut told: HashSet<(usize, String)> = HashSet::new();
+        let mut open: Vec<usize> = Vec::new();
+        for (at, line) in self.lines.iter().enumerate() {
+            if let Some(id) = line.model
+                && self.models[id].kind == ModelKind::Subcircuit
+            {
+                open.push(id);
+                names.enter(id);
                 continue;
             }
-            // Words before the first parameter.
-            let end = words
-                .iter()
-                .position(|w| *w == "=")
-                .map_or(words.len(), |i| i - 1);
-            let bare: Vec<&str> = words[..end]
-                .iter()
-                .copied()
-                .filter(|w| !w.ends_with(':'))
-                .collect();
-            let at = |i: usize| bare.get(i).copied();
-            let name = match head.chars().next() {
-                Some('x') => bare.last().copied().filter(|_| bare.len() > 1),
-                Some('d') => at(3),
-                Some('j' | 'z' | 'w') => at(4),
-                // The substrate node is optional.
-                Some('q') => match (at(4), at(5)) {
-                    (Some(four), Some(five)) if self.named(four).is_none() && !number(five) => {
-                        Some(five)
-                    }
-                    (four, _) => four,
-                },
-                Some('m') => match (at(4), at(5)) {
-                    (Some(four), Some(five)) if self.named(four).is_none() && !number(five) => {
-                        Some(five)
-                    }
-                    (Some(four), None) => Some(four),
-                    (_, five) => five,
-                },
-                Some('s') => at(5),
-                _ => None,
+            let words = line.words();
+            if line.head() == ".ends" {
+                if let Some(id) = open.pop() {
+                    names.leave(id);
+                }
+                continue;
+            }
+            let Some(used) = used_model(&words, &|n| names.has(n)) else {
+                continue;
             };
-            out.extend(name.filter(|n| !n.starts_with('{')).map(str::to_owned));
+            let model = names.find(&used, open.last().copied(), line.section);
+            let start = offset(&line.text, used.name);
+            uses.push(Use {
+                line: at,
+                at: start..start + used.name.len(),
+                model,
+            });
+            let surely = match used.certain {
+                Certain::Yes => true,
+                Certain::UnlessParameter => !params.contains(&used.name.to_ascii_lowercase()),
+                Certain::No => false,
+            };
+            if model.is_some() || !surely {
+                continue;
+            }
+            // A `.model` names its own base; its subcircuits have the name too.
+            let inner = open.iter().skip(1).rev().take(MAX_NESTING).rev();
+            for id in open.first().into_iter().chain(inner).chain(&line.model) {
+                // Not one without an end: its lines are not known.
+                let within = line.span.1 < self.models[*id].lines.1;
+                if within && told.insert((*id, used.name.to_owned())) {
+                    missing.push((*id, used.name.to_owned()));
+                }
+            }
         }
-        out
+        for (id, name) in missing {
+            self.models[id].missing.push(name);
+        }
+        self.uses = uses;
+    }
+
+    /// The words in the lines of a model that name another one.
+    fn uses(&self, model: &Model) -> &[Use] {
+        let (first, last) = model.lines;
+        let from = self
+            .uses
+            .partition_point(|u| self.lines[u.line].span.0 + 1 < first);
+        let to = self
+            .uses
+            .partition_point(|u| self.lines[u.line].span.1 < last);
+        self.uses.get(from..to).unwrap_or_default()
+    }
+
+    /// The lines of a model, its first and last included.
+    fn body(&self, model: &Model) -> &[Line] {
+        let (first, last) = model.lines;
+        let from = self.lines.partition_point(|l| l.span.0 + 1 < first);
+        let to = self.lines.partition_point(|l| l.span.1 < last);
+        self.lines.get(from..to).unwrap_or_default()
+    }
+
+    /// The places of the models at the file's level with the name and kind of `model`: more than
+    /// one in a file with sections, or one that is wrong.
+    fn twins(&self, model: usize) -> impl Iterator<Item = usize> {
+        let of = &self.models[model];
+        self.models
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                m.parent.is_none()
+                    && m.name.eq_ignore_ascii_case(&of.name)
+                    && (m.kind == ModelKind::Subcircuit) == (of.kind == ModelKind::Subcircuit)
+            })
+            .map(|(i, _)| i)
+    }
+
+    /// The place of the model `name` that instances outside can use.
+    fn place(&self, name: &str) -> Result<usize, Error> {
+        self.models
+            .iter()
+            .position(|m| m.parent.is_none() && m.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| self.unknown(name))
+    }
+
+    /// Refuses a model that is different in each section.
+    fn one_section(&self, model: usize) -> Result<(), Error> {
+        let sections: BTreeSet<_> = self.twins(model).map(|i| self.scopes[i].section).collect();
+        if sections.len() < 2 {
+            return Ok(());
+        }
+        let names: Vec<&str> = sections
+            .iter()
+            .flatten()
+            .map(|s| self.sections[*s].as_str())
+            .collect();
+        Err(Error::Invalid(format!(
+            "{} is defined more than once, in the library sections {}: put the section you need \
+             into a file of its own",
+            self.models[model].name,
+            names.join(", ")
+        )))
     }
 
     fn named(&self, name: &str) -> Option<&Model> {
@@ -488,38 +918,48 @@ impl Library {
     /// The text of model `name` with the models, parameters and functions it needs, and nothing
     /// else of the file.
     ///
+    /// Of a file with library sections, only the parameters of the model's own section go along.
+    ///
     /// # Errors
-    /// When the file has no such model.
+    /// When the file has no such model, is encrypted, or has the model or its parameters in
+    /// several sections.
     pub fn extract(&self, name: &str) -> Result<String, Error> {
-        let model = self.model(name).ok_or_else(|| self.unknown(name))?;
+        let model = self.place(name)?;
+        if self.encrypted().is_some() {
+            return Err(Error::Invalid(ENCRYPTED.to_owned()));
+        }
+        self.one_section(model)?;
         let mut wanted = vec![model];
+        let mut seen = HashSet::from([model]);
         let mut i = 0;
-        while i < wanted.len() {
-            let from = wanted[i];
-            for used in self.uses(from) {
-                if let Some(m) = self.visible(&used, from)
-                    && m.parent.is_none()
-                    && !wanted.iter().any(|w| w.lines == m.lines)
+        while let Some(from) = wanted.get(i).copied() {
+            for used in self.uses(&self.models[from]) {
+                if let Some(m) = used.model
+                    && self.scopes[m].parent.is_none()
+                    && seen.insert(m)
                 {
+                    let section = self.scopes[m].section;
+                    if section.is_some() && section != self.scopes[from].section {
+                        self.one_section(m)?;
+                    }
                     wanted.push(m);
                 }
             }
             i += 1;
         }
-        let inside = |line: usize| {
-            self.models
-                .iter()
-                .any(|m| m.kind == ModelKind::Subcircuit && (m.lines.0..=m.lines.1).contains(&line))
-        };
-        // Parameters, functions and options of the file apply to every model in it.
-        let shared = self.lines.iter().filter(|l| {
-            let head = l.head();
-            matches!(head.as_str(), ".param" | ".func" | ".global" | ".options") && {
-                !inside(l.span.0 + 1)
-            }
-        });
-        let mut spans: Vec<(usize, usize)> = shared.map(|l| l.span).collect();
-        for m in &wanted {
+        // Parameters, functions and options of the file apply to every model in it, those of a
+        // section to the models in it.
+        let sections: HashSet<usize> = wanted
+            .iter()
+            .filter_map(|m| self.scopes[*m].section)
+            .collect();
+        let (shared, other): (Vec<&Line>, Vec<&Line>) = self
+            .shared()
+            .into_iter()
+            .partition(|l| l.section.is_none_or(|s| sections.contains(&s)));
+        self.needs_none_of(&other, &shared, &wanted)?;
+        let mut spans: Vec<(usize, usize)> = shared.iter().map(|l| l.span).collect();
+        for m in wanted.iter().map(|m| &self.models[*m]) {
             // With the comment above, which often holds the license and the node list.
             let above = (0..m.lines.0 - 1)
                 .rev()
@@ -536,14 +976,102 @@ impl Library {
         }
         spans.sort_unstable();
         spans.dedup();
+        let hspice = !self.sections.is_empty() || self.is_hspice();
         let mut out = String::new();
         for (first, last) in spans {
             for line in first..=last {
-                out.push_str(self.raw(line).trim_end());
+                let raw = self.raw(line).trim_end();
+                let code = uncomment(raw, hspice).len();
+                match raw[code..].strip_prefix('$') {
+                    // Without the sections `$note` is no comment any more; `$ note` is.
+                    Some(note)
+                        if hspice && named_after(note) && !raw.trim_start().starts_with('*') =>
+                    {
+                        out.push_str(&raw[..=code]);
+                        out.push(' ');
+                        out.push_str(note);
+                    }
+                    _ => out.push_str(raw),
+                }
                 out.push('\n');
             }
         }
         Ok(out)
+    }
+
+    /// The file's own `.param`, `.func`, `.global` and `.options` lines, not those of a
+    /// subcircuit.
+    fn shared(&self) -> Vec<&Line> {
+        let mut subcircuits = self
+            .models
+            .iter()
+            .filter(|m| m.kind == ModelKind::Subcircuit)
+            .peekable();
+        let mut inside = 0;
+        self.lines
+            .iter()
+            .filter(|l| {
+                let at = l.span.0 + 1;
+                while let Some(m) = subcircuits.next_if(|m| m.lines.0 <= at) {
+                    inside = inside.max(m.lines.1);
+                }
+                let head = l.head();
+                at > inside && matches!(head.as_str(), ".param" | ".func" | ".global" | ".options")
+            })
+            .collect()
+    }
+
+    /// Refuses to leave out the lines `other` when a value in the lines `shared` or the models
+    /// `wanted` has a parameter or function of them.
+    fn needs_none_of(
+        &self,
+        other: &[&Line],
+        shared: &[&Line],
+        wanted: &[usize],
+    ) -> Result<(), Error> {
+        let mut left: HashMap<String, usize> = HashMap::new();
+        for line in other {
+            for name in defined(&line.words()) {
+                left.entry(name).or_insert(line.section.unwrap_or_default());
+            }
+        }
+        if left.is_empty() {
+            return Ok(());
+        }
+        let bodies = wanted.iter().flat_map(|m| self.body(&self.models[*m]));
+        let lines: Vec<&Line> = shared.iter().copied().chain(bodies).collect();
+        for line in &lines {
+            for name in defined(&line.words()) {
+                left.remove(&name);
+            }
+            if let Some(m) = line.model.map(|m| &self.models[m])
+                && m.kind == ModelKind::Subcircuit
+            {
+                for (name, _) in &m.params {
+                    left.remove(&name.to_ascii_lowercase());
+                }
+            }
+        }
+        for line in lines {
+            let words = line.words();
+            for (i, word) in words.iter().enumerate() {
+                if !(i > 0 && words[i - 1] == "=" || word.starts_with(['{', '\''])) {
+                    continue;
+                }
+                let names = word.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+                for name in names {
+                    if let Some(section) = left.get(&name.to_ascii_lowercase()) {
+                        return Err(Error::Invalid(format!(
+                            "line {} needs {name}, which is set in the library section {} and \
+                             not beside the model: put both into a file of their own",
+                            line.span.0 + 1,
+                            self.sections.get(*section).map_or("", String::as_str)
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn unknown(&self, name: &str) -> Error {
@@ -564,130 +1092,226 @@ impl Library {
     /// Changes a parameter of model `name`, or adds it, and leaves everything else as it is.
     ///
     /// # Errors
-    /// When the file has no such model, or the parameter or value is not one word.
+    /// When the file has no such model, the parameter or value is not one word, the value is
+    /// spread over lines, or the model does not have it afterwards because of an open bracket or
+    /// quote. The file is then as it was.
     pub fn set_param(&mut self, name: &str, param: &str, value: &str) -> Result<(), Error> {
-        let model = self.model(name).ok_or_else(|| self.unknown(name))?;
+        let id = self.place(name)?;
         let one = |w: &str| {
             !w.is_empty() && !w.contains(['\n', '\r', ';']) && words(w) == [w] && w != "="
         };
-        if !one(param) || !one(value) {
+        if !one(param) || !one(value) || !is_closed(value) {
             return Err(Error::Invalid(format!(
                 "{param}={value}: give a name and a number, or an expression in braces"
             )));
         }
+        let model = &self.models[id];
         let subcircuit = model.kind == ModelKind::Subcircuit;
-        let first = model.lines.0 - 1;
+        let optional = &self.scopes[id].optional;
+        if optional.iter().any(|o| o.eq_ignore_ascii_case(param)) {
+            return Err(Error::Invalid(format!(
+                "{param} is an optional node of {name}, not a parameter"
+            )));
+        }
         let line = self
             .lines
             .iter()
-            .find(|l| l.span.0 == first)
+            .find(|l| l.model == Some(id))
             .ok_or_else(|| self.unknown(name))?;
-        let span = line.span;
-        for i in span.0..=span.1 {
-            if self.raw(i).trim_start().starts_with('*') {
-                continue;
-            }
-            let base = self.ranges[i].start;
-            let code = uncomment(self.raw(i));
-            let found = words(code);
-            for (n, w) in found.iter().enumerate() {
-                if w.eq_ignore_ascii_case(param) && found.get(n + 1) == Some(&"=") {
-                    let Some(old) = found.get(n + 2) else {
-                        // The value is on the next line; join them.
-                        return Err(Error::Invalid(format!(
-                            "{param}: its value is on another line; rewrite the model"
-                        )));
-                    };
-                    let at = base + (old.as_ptr() as usize - code.as_ptr() as usize);
-                    let text = format!(
-                        "{}{value}{}",
-                        &self.text[..at],
-                        &self.text[at + old.len()..]
-                    );
-                    return self.replace(&text);
-                }
-            }
-        }
-        // A new parameter goes on a line of its own.
-        let has_params = !model.params.is_empty();
-        let end = self.ranges[span.1].start + uncomment(self.raw(span.1)).trim_end().len();
-        let keep_open = !subcircuit && self.text[..end].ends_with(')');
-        let at = if keep_open { end - 1 } else { end };
-        let intro = if subcircuit && !has_params && self.dialect() == Dialect::Pspice {
-            "PARAMS: "
+        let found = line.words();
+        let at = found
+            .windows(2)
+            .position(|w| w[0].eq_ignore_ascii_case(param) && w[1] == "=");
+        let text = if let Some(at) = at {
+            let place = found.get(at + 2).and_then(|old| line.place(old));
+            let Some(place) = place else {
+                return Err(Error::Invalid(format!(
+                    "{param}: its value is spread over lines, or there is none; rewrite the model"
+                )));
+            };
+            self.with(from_ref(&place), value)
         } else {
-            ""
+            // A new parameter goes on a line of its own.
+            let (_, start, len) = line.parts.last().copied().unwrap_or_default();
+            let end = start + len;
+            let pspice = self.dialect() == Dialect::Pspice;
+            // The words after the name, and the last list in them.
+            let rest = found.get(2..).unwrap_or_default();
+            let list = (0..rest.len()).rfind(|i| list_starts(rest, *i));
+            let intro = match list {
+                _ if !subcircuit => "",
+                Some(i) if rest[i][..1].eq_ignore_ascii_case("p") => "",
+                None if !model.params.is_empty() || !pspice => "",
+                _ => "PARAMS: ",
+            };
+            let texts = list.filter(|i| rest[*i][..1].eq_ignore_ascii_case("t"));
+            if let Some(place) = texts.and_then(|i| line.place(rest[i])) {
+                // `TEXT:` comes last.
+                let before = (0..rest.len())
+                    .filter(|i| list_starts(rest, *i))
+                    .rev()
+                    .nth(1);
+                let intro = match before {
+                    Some(i) if rest[i][..1].eq_ignore_ascii_case("p") => "",
+                    _ => intro,
+                };
+                let at = place.start;
+                self.with(from_ref(&(at..at)), &format!("{intro}{param}={value} "))
+            } else {
+                let keep_open = !subcircuit && len > 0 && closes_list(&line.text);
+                let at = if keep_open { end - 1 } else { end };
+                let from = self.text[..at].trim_end().len();
+                let new_line = self.line_end(line.span.1);
+                self.with(
+                    from_ref(&(from..at)),
+                    &format!("{new_line}+ {intro}{param}={value}"),
+                )
+            }
         };
-        let text = format!(
-            "{}\n+ {intro}{param}={value}{}",
-            self.text[..at].trim_end(),
-            &self.text[at..]
-        );
-        self.replace(&text)
+        let after = self.reread(&text)?;
+        let is = |p: &&(String, String)| p.0.eq_ignore_ascii_case(param);
+        let others = |m: &Model| -> Vec<(String, String)> {
+            m.params.iter().filter(|p| !is(p)).cloned().collect()
+        };
+        let same = after.models.len() == self.models.len()
+            && self
+                .models
+                .iter()
+                .zip(&after.models)
+                .enumerate()
+                .all(|(i, (a, b))| {
+                    let params = if i == id {
+                        b.params.iter().filter(is).any(|p| p.1 == value) && others(a) == others(b)
+                    } else {
+                        a.params == b.params
+                    };
+                    params && a.name == b.name && a.kind == b.kind && a.nodes == b.nodes
+                })
+            && self
+                .scopes
+                .iter()
+                .map(|s| &s.optional)
+                .eq(after.scopes.iter().map(|s| &s.optional));
+        if !same {
+            return Err(self.damaged(id));
+        }
+        *self = after;
+        Ok(())
     }
 
-    /// Gives model `name` another name, also where the file uses it.
+    /// Gives model `name` another name, also where the file uses it. Nodes and parameters with
+    /// that name stay, and so do the models of a subcircuit that have it too.
     ///
     /// # Errors
-    /// When the file has no such model, or `new` is taken or not one word.
+    /// When the file has no such model, `new` is taken or not a name, or the file does not have
+    /// it afterwards because of an open bracket or quote. The file is then as it was.
     pub fn rename(&mut self, name: &str, new: &str) -> Result<(), Error> {
-        let model = self.model(name).ok_or_else(|| self.unknown(name))?.clone();
-        if words(new) != [new] || new.contains(['=', '*', '$', ';', '\n']) {
+        let id = self.place(name)?;
+        let odd = [
+            '=', '*', '$', ';', '\n', '\r', '"', '\'', '(', ')', '[', ']', '{', '}',
+        ];
+        if words(new) != [new]
+            || new.contains(odd)
+            || new.starts_with(['+', '.'])
+            || new.ends_with(':')
+        {
             return Err(Error::Invalid(format!("{new:?} is not a model name")));
         }
         if !new.eq_ignore_ascii_case(name) && self.named(new).is_some() {
             return Err(Error::Invalid(format!("the file already has a {new}")));
         }
-        let mut edits: Vec<Range<usize>> = Vec::new();
-        let mut within = Vec::new();
+        // All of that name, so that every section keeps its model.
+        let models: HashSet<usize> = self.twins(id).collect();
+        let mut found: Vec<(&Line, &str)> = Vec::new();
+        let mut open: Vec<usize> = Vec::new();
         for line in &self.lines {
-            let head = line.head();
-            let definition = line.span.0 + 1 == model.lines.0;
-            let end = head == ".ends" && line.span.1 + 1 == model.lines.1;
-            let used = head.starts_with(['x', 'd', 'j', 'z', 'q', 'm', 's', 'w']);
-            if definition || end || used {
-                within.push((line.span, definition || end));
+            let words = line.words();
+            if let Some(m) = line.model {
+                if models.contains(&m) {
+                    found.push((line, words[1]));
+                }
+                if self.models[m].kind == ModelKind::Subcircuit {
+                    open.push(m);
+                }
+            } else if line.head() == ".ends"
+                && open.pop().is_some_and(|m| models.contains(&m))
+                && let Some(end) = words.get(1).filter(|w| w.eq_ignore_ascii_case(name))
+            {
+                found.push((line, end));
             }
         }
-        for ((first, last), defines) in within {
-            'line: for i in first..=last {
-                let raw = self.raw(i);
-                if raw.trim_start().starts_with('*') {
-                    continue;
-                }
-                let code = uncomment(raw);
-                let skip = usize::from(i == first);
-                let found = words(code);
-                for (n, w) in found.iter().enumerate().skip(skip) {
-                    if found.get(n + 1) == Some(&"=") {
-                        break 'line;
-                    }
-                    if w.eq_ignore_ascii_case(name) {
-                        let at =
-                            self.ranges[i].start + (w.as_ptr() as usize - code.as_ptr() as usize);
-                        edits.push(at..at + w.len());
-                        if defines {
-                            break 'line;
-                        }
-                    }
-                }
+        for used in &self.uses {
+            if used.model.is_some_and(|m| models.contains(&m)) {
+                let line = &self.lines[used.line];
+                found.push((line, &line.text[used.at.clone()]));
             }
         }
-        let mut text = self.text.clone();
-        for range in edits.into_iter().rev() {
-            text.replace_range(range, new);
+        let places: Option<Vec<Range<usize>>> = found.iter().map(|(l, w)| l.place(w)).collect();
+        let mut places = places.ok_or_else(|| self.damaged(id))?;
+        places.sort_unstable_by_key(|p| p.start);
+        let after = self.reread(&self.with(&places, new))?;
+        let targets = |l: &Self| -> Vec<Option<usize>> { l.uses.iter().map(|u| u.model).collect() };
+        let same = after.models.len() == self.models.len()
+            && self
+                .models
+                .iter()
+                .zip(&after.models)
+                .enumerate()
+                .all(|(i, (a, b))| {
+                    let name = if models.contains(&i) { new } else { &a.name };
+                    b.name == name && a.kind == b.kind && a.nodes == b.nodes && a.params == b.params
+                })
+            && targets(self) == targets(&after);
+        if !same {
+            return Err(self.damaged(id));
         }
-        self.replace(&text)
+        *self = after;
+        Ok(())
     }
 
-    fn replace(&mut self, text: &str) -> Result<(), Error> {
-        *self = Self::parse(text)?;
-        Ok(())
+    fn damaged(&self, model: usize) -> Error {
+        let m = &self.models[model];
+        Error::Invalid(format!(
+            "{} cannot be changed: look for an open bracket or quote in line {}, or where it is \
+             used",
+            m.name, m.lines.0
+        ))
+    }
+
+    /// The text with `new` at each of `places`, which are in order.
+    fn with(&self, places: &[Range<usize>], new: &str) -> String {
+        let mut out = String::with_capacity(self.text.len() + places.len() * new.len());
+        let mut at = 0;
+        for place in places {
+            out.push_str(&self.text[at..place.start]);
+            out.push_str(new);
+            at = place.end;
+        }
+        out.push_str(&self.text[at..]);
+        out
+    }
+
+    /// How line `i` ends; the last line of a file may have to look at the one before.
+    fn line_end(&self, i: usize) -> &str {
+        let end = |i: usize| {
+            let next = self.ranges.get(i + 1).map_or(self.text.len(), |r| r.start);
+            &self.text[self.ranges[i].end..next]
+        };
+        let ends = [Some(i), i.checked_sub(1)].into_iter().flatten().map(end);
+        ends.into_iter().find(|e| !e.is_empty()).unwrap_or("\n")
+    }
+
+    fn reread(&self, text: &str) -> Result<Self, Error> {
+        Ok(Self {
+            encoding: self.encoding,
+            ..Self::parse(text)?
+        })
     }
 
     /// The dialect the file is written in.
     pub fn dialect(&self) -> Dialect {
         let mut found = Dialect::Generic;
+        let includes = !self.includes().is_empty();
         for line in &self.lines {
             let text = line.text.to_ascii_lowercase();
             let head = text.split_whitespace().next().unwrap_or_default();
@@ -707,11 +1331,21 @@ impl Library {
                 || head.starts_with('u') && text.contains("dgtl")
             {
                 found = Dialect::Pspice;
-            } else if found == Dialect::Generic && section && self.includes().is_empty() {
+            } else if found == Dialect::Generic && section && !includes {
                 found = Dialect::Hspice;
             }
         }
         found
+    }
+
+    /// The first line of an encrypted part, from 0.
+    fn encrypted(&self) -> Option<usize> {
+        (0..self.ranges.len()).find(|i| {
+            let line = self.raw(*i).to_ascii_lowercase();
+            line.contains("$cdnencstart")
+                || line.contains("ltspice encrypted")
+                || line.trim_start().starts_with(".prot")
+        })
     }
 
     /// What to know before using the file: syntax errors, models that are missing, and what
@@ -725,20 +1359,8 @@ impl Library {
                 message,
             });
         };
-        let encrypted = (0..self.ranges.len()).find(|i| {
-            let line = self.raw(*i).to_ascii_lowercase();
-            line.contains("$cdnencstart")
-                || line.contains("ltspice encrypted")
-                || line.trim_start().starts_with(".prot")
-        });
-        if let Some(i) = encrypted {
-            say(
-                Severity::Error,
-                i + 1,
-                "the model is encrypted: only the simulator it was made for can run it. Ask the \
-                 manufacturer for an unencrypted model, or write a behavioural one"
-                    .to_owned(),
-            );
+        if let Some(i) = self.encrypted() {
+            say(Severity::Error, i + 1, ENCRYPTED.to_owned());
             return out;
         }
         let mut open: Vec<(usize, &str)> = Vec::new();
@@ -823,6 +1445,21 @@ impl Library {
             }
         }
         self.instances(&mut say);
+        let mut micro = self.lines.iter().filter_map(|l| Some((l, micro(&l.text)?)));
+        if let Some((line, value)) = micro.next() {
+            let more = match micro.count() {
+                0 => String::new(),
+                n => format!(", and so in {n} more lines"),
+            };
+            say(
+                Severity::Warning,
+                line.span.0 + 1,
+                format!(
+                    "{value} has the character µ, which a simulator may not know and leave out: \
+                     write u{more}"
+                ),
+            );
+        }
         for path in self.includes() {
             say(
                 Severity::Error,
@@ -851,42 +1488,305 @@ impl Library {
 
     /// Subcircuit instances with another number of nodes than the subcircuit.
     fn instances(&self, say: &mut impl FnMut(Severity, usize, String)) {
-        for line in &self.lines {
-            if !line.head().starts_with('x') {
-                continue;
-            }
-            let words = line.words();
-            let end = words
-                .iter()
-                .position(|w| *w == "=")
-                .map_or(words.len(), |i| i - 1);
-            let bare: Vec<&str> = words[..end]
-                .iter()
-                .copied()
-                .filter(|w| !w.ends_with(':'))
-                .collect();
-            let [name, nodes @ .., of] = bare.as_slice() else {
+        for used in &self.uses {
+            let line = &self.lines[used.line];
+            let Some(id) = used.model.filter(|_| line.head().starts_with('x')) else {
                 continue;
             };
-            let sub = self
-                .models
+            let sub = &self.models[id];
+            let words = line.words();
+            let bare = bare_words(&words);
+            let of = &line.text[used.at.clone()];
+            // The name before the nodes, the subcircuit after them.
+            let nodes = bare
                 .iter()
-                .find(|m| m.kind == ModelKind::Subcircuit && m.name.eq_ignore_ascii_case(of));
-            if let Some(sub) = sub
-                && sub.nodes.len() != nodes.len()
-            {
+                .position(|w| offset(&line.text, w) == used.at.start)
+                .unwrap_or_default()
+                .saturating_sub(1);
+            let optional = self.scopes[id].optional.len();
+            let fits = (sub.nodes.len()..=sub.nodes.len() + optional).contains(&nodes);
+            if sub.kind == ModelKind::Subcircuit && !fits {
+                let has = match optional {
+                    0 => String::new(),
+                    n => format!(", and {n} optional ones"),
+                };
                 say(
                     Severity::Error,
                     line.span.0 + 1,
                     format!(
-                        "{name} connects {} nodes, but {of} has {}",
-                        nodes.len(),
+                        "{} connects {nodes} nodes, but {of} has {}{has}",
+                        bare[0],
                         sub.nodes.len()
                     ),
                 );
             }
         }
     }
+}
+
+/// Why an encrypted model is refused.
+const ENCRYPTED: &str = "the model is encrypted: only the simulator it was made for can run it. \
+                         Ask the manufacturer for an unencrypted model, or write a behavioural one";
+
+/// The models of a file by name, as its lines see them one after the other.
+struct Names<'a> {
+    scopes: &'a [Scope],
+    /// A number for each name in lower case.
+    ids: HashMap<String, usize>,
+    /// Name and whether it is a subcircuit, of each model.
+    keys: Vec<(usize, bool)>,
+    /// The models inside each subcircuit, one level down.
+    children: Vec<Vec<usize>>,
+    /// All models of a name, in file order.
+    all: Vec<Vec<usize>>,
+    /// The first of a name at the file's level, by section and in any.
+    sections: HashMap<((usize, bool), Option<usize>), usize>,
+    first: HashMap<(usize, bool), usize>,
+    /// Those of the open subcircuits, with the subcircuit, the innermost last.
+    open: HashMap<(usize, bool), Vec<(usize, usize)>>,
+}
+
+impl<'a> Names<'a> {
+    fn new(models: &[Model], scopes: &'a [Scope]) -> Self {
+        let mut this = Self {
+            scopes,
+            ids: HashMap::new(),
+            keys: Vec::new(),
+            children: vec![Vec::new(); models.len()],
+            all: Vec::new(),
+            sections: HashMap::new(),
+            first: HashMap::new(),
+            open: HashMap::new(),
+        };
+        for (i, (model, scope)) in models.iter().zip(scopes).enumerate() {
+            let next = this.ids.len();
+            let id = *this
+                .ids
+                .entry(model.name.to_ascii_lowercase())
+                .or_insert(next);
+            if id == next {
+                this.all.push(Vec::new());
+            }
+            this.all[id].push(i);
+            let key = (id, model.kind == ModelKind::Subcircuit);
+            this.keys.push(key);
+            if let Some(parent) = scope.parent {
+                this.children[parent].push(i);
+            } else {
+                this.sections.entry((key, scope.section)).or_insert(i);
+                this.first.entry(key).or_insert(i);
+            }
+        }
+        this
+    }
+
+    /// Whether any model has the name.
+    fn has(&self, name: &str) -> bool {
+        self.ids.contains_key(&name.to_ascii_lowercase())
+    }
+
+    /// The lines of a subcircuit start: its own models hide those outside.
+    fn enter(&mut self, model: usize) {
+        for child in &self.children[model] {
+            let open = self.open.entry(self.keys[*child]).or_default();
+            if open.last().is_none_or(|(of, _)| *of != model) {
+                open.push((model, *child));
+            }
+        }
+    }
+
+    fn leave(&mut self, model: usize) {
+        for child in &self.children[model] {
+            if let Some(open) = self.open.get_mut(&self.keys[*child])
+                && open.last().is_some_and(|(of, _)| *of == model)
+            {
+                open.pop();
+            }
+        }
+    }
+
+    /// The model a word means in a line of the subcircuit `within` and of a section: one of the
+    /// kind the line asks for when there is one.
+    fn find(&self, used: &Used, within: Option<usize>, section: Option<usize>) -> Option<usize> {
+        let id = *self.ids.get(&used.name.to_ascii_lowercase())?;
+        let visible = |key: (usize, bool)| {
+            let open = self.open.get(&key).and_then(|o| o.last()).map(|o| o.1);
+            open.or_else(|| self.sections.get(&(key, section)).copied())
+                .or_else(|| self.sections.get(&(key, None)).copied())
+                .or_else(|| self.first.get(&key).copied())
+        };
+        visible((id, used.subcircuit))
+            .or_else(|| visible((id, !used.subcircuit)))
+            // One further inside, which some files count on.
+            .or_else(|| {
+                let within = within?;
+                let next = self.all[id].partition_point(|m| *m <= within);
+                let model = *self.all[id].get(next)?;
+                (model <= self.scopes[within].last).then_some(model)
+            })
+    }
+}
+
+/// Whether a name that the file does not have is a model that is missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Certain {
+    Yes,
+    /// `R1 a b RX` may have its value from a parameter.
+    UnlessParameter,
+    No,
+}
+
+/// The model that a line names.
+struct Used<'a> {
+    name: &'a str,
+    /// Whether the line asks for a `.subckt`.
+    subcircuit: bool,
+    certain: Certain,
+}
+
+/// Words before the first parameter.
+fn bare_words<'a>(words: &[&'a str]) -> Vec<&'a str> {
+    let bare = words[..before_params(words)].iter().copied();
+    bare.filter(|w| !w.ends_with(':')).collect()
+}
+
+/// The word of a line that names a model. `known` tells whether the file has a model of a name.
+fn used_model<'a>(words: &[&'a str], known: &dyn Fn(&str) -> bool) -> Option<Used<'a>> {
+    let yes = |name| Used {
+        name,
+        subcircuit: false,
+        certain: Certain::Yes,
+    };
+    let head = words.first()?;
+    if head.eq_ignore_ascii_case(".model") {
+        return a_kind_of(words).map(|(name, _)| yes(name));
+    }
+    let bare = bare_words(words);
+    let at = |i: usize| bare.get(i).copied();
+    let letter = head.chars().next()?.to_ascii_lowercase();
+    let used = match letter {
+        'x' => Used {
+            subcircuit: true,
+            ..yes(instance_of(&bare, known)?)
+        },
+        'd' => yes(at(3)?),
+        'j' | 'z' | 'w' => yes(at(4)?),
+        // The substrate node is optional.
+        'q' => match (at(4), at(5)) {
+            (Some(four), Some(five)) if !known(four) && !number(five) => yes(five),
+            (four, _) => yes(four?),
+        },
+        'm' => match (at(4), at(5)) {
+            (Some(four), Some(five)) if !known(four) && !number(five) => yes(five),
+            (Some(four), None) => yes(four),
+            (_, five) => yes(five?),
+        },
+        's' | 'o' => yes(at(5)?),
+        // `R1 a b MODEL 1k`, `R1 a b 1k MODEL`, and `R1 a b VALUE`, a parameter without braces.
+        'r' | 'c' | 'l' => {
+            let two = || [at(3), at(4)].into_iter().flatten();
+            let name = two().find(|w| known(w)).or_else(|| {
+                let word = two().find(|w| !number(w))?;
+                (plain_name(word) && !ELEMENT_WORDS.iter().any(|k| word.eq_ignore_ascii_case(k)))
+                    .then_some(word)
+            });
+            Used {
+                certain: Certain::UnlessParameter,
+                ..yes(name?)
+            }
+        }
+        // `K1 L1 L2 0.9 CORE`: after the coupling.
+        'k' => {
+            let value = |w: &&str| number(w) || w.starts_with(['{', '\'']);
+            let coupling = bare.iter().skip(2).position(value)? + 2;
+            yes(at(coupling + 1).filter(|w| known(w) || plain_name(w))?)
+        }
+        'a' => {
+            let name = bare.last().filter(|_| bare.len() > 1)?;
+            Used {
+                // An A device of LTspice has eight nodes and then a type of its own.
+                certain: if bare.len() == 10 || !plain_name(name) {
+                    Certain::No
+                } else {
+                    Certain::Yes
+                },
+                ..yes(name)
+            }
+        }
+        _ => return None,
+    };
+    (!used.name.starts_with('{')).then_some(used)
+}
+
+/// What may follow the value of a resistor, capacitor or inductor without being a model.
+const ELEMENT_WORDS: [&str; 7] = ["noiseless", "tc", "temp", "poly", "m", "ic", "value"];
+
+/// The subcircuit of an instance: its last word, or the one before a comment such as `$note`.
+fn instance_of<'a>(bare: &[&'a str], known: &dyn Fn(&str) -> bool) -> Option<&'a str> {
+    let last = *bare.last().filter(|_| bare.len() > 1)?;
+    if known(last) {
+        return Some(last);
+    }
+    let note = bare.iter().skip(2).position(|w| w.starts_with('$'));
+    let before = note.map(|i| bare[i + 1]).filter(|w| known(w));
+    Some(before.unwrap_or(last))
+}
+
+/// Whether a word can be a name and not an expression.
+fn plain_name(word: &str) -> bool {
+    word.starts_with(|c: char| c.is_alphabetic() || c == '_')
+        && word
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '#' | '$' | '%' | '!'))
+}
+
+/// Whether the one argument of a `.lib` is the name of a section of this file and not a path.
+fn is_section(word: &str) -> bool {
+    !word.contains(['"', '\'', '.', '/', '\\'])
+}
+
+fn is_param(head: &str) -> bool {
+    head == ".param"
+}
+
+/// The parameters or the function a `.param` or `.func` line defines, in lower case.
+fn defined(words: &[&str]) -> Vec<String> {
+    match words {
+        [head, ..] if is_param(&head.to_ascii_lowercase()) => {
+            let found = pairs(words).into_iter();
+            found.map(|p| p.0.to_ascii_lowercase()).collect()
+        }
+        [head, name, ..] if head.eq_ignore_ascii_case(".func") => vec![name.to_ascii_lowercase()],
+        _ => Vec::new(),
+    }
+}
+
+/// Whether a `.model` ends with the parenthesis around its parameters, not with one of a value.
+fn closes_list(text: &str) -> bool {
+    if !text.ends_with(')') {
+        return false;
+    }
+    let mut depth = 0usize;
+    for (i, c) in text.char_indices().rev() {
+        match c {
+            ')' => depth += 1,
+            '(' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 {
+            return !text[..i].trim_end().ends_with('=');
+        }
+    }
+    true
+}
+
+/// The number before the first micro sign of a line, with the sign.
+fn micro(text: &str) -> Option<&str> {
+    let is_micro = |c: char| matches!(c, '\u{b5}' | '\u{3bc}');
+    text.match_indices(is_micro).find_map(|(i, sign)| {
+        let number = text[..i].trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+        (number.len() < i).then(|| &text[number.len()..i + sign.len()])
+    })
 }
 
 /// The model a `.model` is a kind of (`AKO:name`), and where its own type and parameters start.
@@ -903,7 +1803,9 @@ fn a_kind_of<'a>(words: &[&'a str]) -> Option<(&'a str, usize)> {
 
 /// Whether a word is a number, with or without a suffix.
 fn number(word: &str) -> bool {
-    word.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+    word.strip_prefix(['+', '-'])
+        .unwrap_or(word)
+        .starts_with(|c: char| c.is_ascii_digit() || c == '.')
 }
 
 #[cfg(test)]

@@ -45,3 +45,29 @@ A pin has `numbers` (several are drawn stacked as one pin), `name`, `kind`, and 
   open. A node without either is an error.
 - The result holds the chosen model and what it uses, no more.
 - Encrypted models are refused.
+
+## SPICE files
+
+Names are the same in any case. A file is UTF-8, UTF-16 or Windows-1252, with or without a
+byte-order mark; lines end at `\n`, `\r\n` or a lone `\r`. `spice::Library::read` and `to_bytes`
+keep the encoding, so bytes that no edit touches stay.
+
+- `;` starts a comment, and so does `$` after a blank. A `$` with a name behind it, such as
+  PSpice's `$N_0001` and `$G_DPWR`, is a node, except at the start of a line and in a file with
+  HSPICE sections (`.endl`).
+- A model is looked for in the subcircuit that uses it, then in those around it, then in the file.
+- Devices that name a model: `X D Q J Z M S W`, `R C L` (before or after the value), `K` (after the
+  coupling), `O` and `A` (the last word). For `R C L` a name that a `.param` or a subcircuit has is
+  a value.
+- A name that the file does not have is missing in the model that uses it and in up to 64
+  (`MAX_NESTING`) subcircuits around it, always in the outermost.
+- Nodes after `OPTIONAL:` are not in the node list; an instance may connect them or not.
+- `extract` takes a model with what it uses, the file's own `.param`, `.func`, `.global` and
+  `.options`, and those of the model's own library section. Refused: an encrypted file, a model
+  that several sections define, and one that needs a parameter only another section has.
+- `set_param` and `rename` change only the value or name itself. Refused: a value spread over
+  lines, a new name that does not read back as one, and an edit that the model would not have
+  afterwards because of an open bracket or quote. The file is then as it was.
+- `rename` leaves nodes, parameters and the models of a subcircuit that have the same name. A model
+  that several sections define gets the new name in each.
+- `check` warns about `µ` in a value.
