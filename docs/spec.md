@@ -44,4 +44,5 @@ A pin has `numbers` (several are drawn stacked as one pin), `name`, `kind`, and 
 - Every node goes to a pin: by name when they agree, else by `pins`. An empty pin leaves the node
   open. A node without either is an error.
 - The result holds the chosen model and what it uses, no more.
-- Encrypted models are refused.
+- Encrypted models are refused. On an encryption marker, `schtool models` reports the file and
+  line and exits with a failure before listing or extracting any model from that file.

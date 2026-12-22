@@ -57,6 +57,9 @@ fn run_models(args: &[String]) -> Result<(), String> {
             }
             Err(e) => return Err(format!("{path}: {e}")),
         };
+        if let Some(error) = library.encryption_error() {
+            return Err(format!("{path}, line {}: {}", error.line, error.message));
+        }
         if let Some(name) = name {
             print!("{}", library.extract(name).map_err(|e| e.to_string())?);
             continue;
