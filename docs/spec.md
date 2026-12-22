@@ -35,12 +35,22 @@ A pin has `numbers` (several are drawn stacked as one pin), `name`, `kind`, and 
 ## Edits
 
 `edit::SymbolEdit` holds only what changes: what is absent stays. A field set to null is removed.
+The description and the datasheet change in every copy that a reader gives.
 
-- `pins` finds pins by the number they have now, so numbers can be swapped in one edit.
-- `add_pins` and a new `side` use the next free place on that side, or `at` in millimetres.
-- The body grows when a pin needs room. Pins on an edge that moves go with it, with a warning.
-- Refused: unknown pins, a number used twice, a symbol without pins, a place more than 1000 mm
-  out, and an edit that changes nothing.
+- `fields` can also set the symbol's own reference, value and footprint, by the names the tool has
+  for them: `Reference`, `Value` and `Footprint`, in Altium `Designator` and `Comment`. The
+  reference and the value cannot be removed. Their drawn texts follow a change.
+- `pins` finds pins by the number they have now, so numbers can be swapped in one edit. When
+  several pins of a unit have that number, all of them change, with a warning.
+- A pin that is named by its number is named by the new one; an empty name gives the number.
+- A hidden pin does not become a power input: it gets passive, with a warning.
+- `add_pins` and a new `side` use the next free place on that side, or `at` in millimetres. At a
+  free place a pin is as long as its neighbours there, so it ends on the body.
+- The body grows when a pin needs room. Pins on an edge that moves go with it, with a warning, and
+  so do visible fields beyond it. Units with the same body grow alike.
+- Refused: unknown pins, a new pin number that is empty or has a blank inside, a number that
+  another pin of any unit has (one pin that units share, or numbers that were double before, may
+  stay), a symbol without pins, a place more than 1000 mm out, and an edit that changes nothing.
 
 ## Simulation
 
