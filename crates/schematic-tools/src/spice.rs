@@ -831,18 +831,11 @@ impl Library {
             );
         }
         match self.dialect() {
-            Dialect::Pspice => say(
-                Severity::Warning,
-                0,
-                "PSpice syntax: KiCad's simulator needs its PSpice compatibility mode (the \
-                 default), Altium reads it as it is"
-                    .to_owned(),
-            ),
             Dialect::Ltspice => say(
                 Severity::Warning,
                 0,
-                "LTspice syntax: KiCad needs its LTspice compatibility mode, and LTspice's own A \
-                 devices and element parameters may fail in KiCad and Altium"
+                "LTspice syntax: its own A devices and element parameters may fail in KiCad and \
+                 Altium"
                     .to_owned(),
             ),
             Dialect::Hspice => say(
@@ -850,7 +843,8 @@ impl Library {
                 0,
                 "HSPICE library sections: take out the section you need".to_owned(),
             ),
-            Dialect::Generic => {}
+            // KiCad's default mode and Altium both read PSpice.
+            Dialect::Pspice | Dialect::Generic => {}
         }
         out
     }
@@ -968,8 +962,7 @@ R1 a b 1meg
         assert!(lib.extract("OTHER2").unwrap().contains("(BF=20)"));
         assert_eq!(lib.dialect(), Dialect::Pspice);
         let remarks = lib.check();
-        assert_eq!(remarks.len(), 1, "{remarks:?}");
-        assert_eq!(remarks[0].severity, Severity::Warning);
+        assert_eq!(remarks, []);
     }
 
     #[test]

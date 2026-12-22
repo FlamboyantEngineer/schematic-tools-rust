@@ -1,0 +1,28 @@
+# A made-up amplifier with a behavioural simulation model.
+name = "SIMAMP"
+reference = "U"
+description = "Amplifier"
+pins = [
+  { numbers = ["1"], name = "OUT", kind = "output" },
+  { numbers = ["2"], name = "V-", kind = "power_input" },
+  { numbers = ["3"], name = "IN+", kind = "input" },
+  { numbers = ["4"], name = "IN-", kind = "input" },
+  { numbers = ["5"], name = "V+", kind = "power_input" },
+]
+[simulation]
+model = "SIMAMP"
+text = """
+* Behavioural amplifier, PSpice syntax
+.subckt SIMAMP inp inn vcc vee out PARAMS: GAIN=1k ROUT=10
+E1 mid 0 VALUE={LIMIT(GAIN*V(inp,inn),V(vee),V(vcc))}
+R1 mid out {ROUT}
+R2 inp inn 1meg
+.ends
+"""
+[simulation.pins]
+inp = "IN+"
+inn = "IN-"
+vcc = "V+"
+vee = "V-"
+[simulation.params]
+GAIN = "100"

@@ -1,1 +1,63 @@
 # schematic-tools-rust
+
+Schematic symbols with their simulation models, for KiCad and Altium libraries.
+
+- `crates/schematic-tools` (`schematic-tools`): the library. `symbol` draws a symbol from a pin
+  list, `spice` reads, checks and edits SPICE model files, `simulation` connects a model to a
+  symbol's pins, and `ibis` reads IBIS files.
+- `crates/schematic-cli` (binary `schtool`): the command line.
+
+```sh
+schtool symbol part.toml --kicad lib/Parts.kicad_sym --altium lib/Parts.SchLib
+schtool models vendor.lib                 # models, nodes, and what keeps them from simulating
+schtool models vendor.lib --extract AMP1  # one model with everything it needs
+```
+
+## Symbols
+
+A spec (TOML or JSON) lists every pin with its number, name and type; see
+[ti-tps1689.toml](examples/symbols/ti-tps1689.toml). Without `units` the pins are grouped by
+function: inputs left, outputs right, supplies on top, grounds at the bottom. With `units` they go
+where the datasheet's own symbol has them. Active-low pins get an overbar (`~{NAME}`) or a bubble
+(`inverted`). The result warns about types or inversions that do not go with a pin's name.
+
+## Simulation models
+
+```toml
+[simulation]
+model = "AMP1"             # a .subckt or .model
+file = "vendor.lib"        # or `text` with the SPICE itself
+pins = { inp = "IN+", inn = "4", temp = "" }  # model node to pin name or number; "" leaves it open
+params = { GAIN = "100k" }
+```
+
+Nodes named like a pin need no entry. A resistor, capacitor or inductor needs no model:
+`element = "R"` with `params = { value = "4k7" }`. Only the chosen model and what it uses go along.
+
+| | KiCad | Altium |
+| --- | --- | --- |
+| In the symbol | `Sim.*` fields | a SIM model with pin map, netlist template and parameters |
+| Model file | beside the library, named by its path from the project | the same file; add it to the project |
+
+A model is not put inside a KiCad symbol: KiCad 9 to 11 do not find files embedded in a symbol when
+they simulate. The netlists of KiCad 9, 10 and 11 were checked with subcircuits, transistors and
+plain elements, and simulated with ngspice. The Altium records follow those of real schematics and
+have not been opened in Altium Designer yet.
+
+SPICE, PSpice, LTspice and HSPICE files are read. Encrypted models are refused, since only the
+simulator they were made for can run them. IBIS files are read to check a pin table; they describe
+buffers for signal integrity and are not attached to symbols.
+
+## Building
+
+Clone [pcb-viewer-rust](https://github.com/FlamboyantEngineer/pcb-viewer-rust),
+[kicad-tools-rust](https://github.com/FlamboyantEngineer/kicad-tools-rust),
+[altium-tools-rust](https://github.com/FlamboyantEngineer/altium-tools-rust) and
+[rusty-components](https://github.com/FlamboyantEngineer/rusty-components) (`dev` branches) beside
+this repository.
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```

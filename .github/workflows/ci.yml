@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      # Some of these repositories use SHA-256 objects, which plain `git clone` handles; check
+      # out by hand rather than with actions/checkout.
+      - name: Check out this repository
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git clone "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" schematic-tools-rust
+          cd schematic-tools-rust
+          git fetch --depth 1 origin "${GITHUB_SHA}" || git fetch origin "${GITHUB_REF}"
+          git checkout --detach "${GITHUB_SHA}"
+      # The branch with the same name when there is one, otherwise dev. Set SIBLING_REPO_TOKEN
+      # (read access) when a sibling is private.
+      - name: Check out the libraries next to it
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          TOKEN: ${{ secrets.SIBLING_REPO_TOKEN || github.token }}
+        run: |
+          for name in pcb-viewer-rust kicad-tools-rust altium-tools-rust rusty-components; do
+            url="https://x-access-token:${TOKEN}@github.com/FlamboyantEngineer/$name.git"
+            git clone --depth 1 --branch "$BRANCH" "$url" "$name" \
+              || git clone --depth 1 --branch dev "$url" "$name"
+          done
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Format
+        working-directory: schematic-tools-rust
+        run: cargo fmt --all --check
+      - name: Lint
+        working-directory: schematic-tools-rust
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        working-directory: schematic-tools-rust
+        run: cargo test --locked

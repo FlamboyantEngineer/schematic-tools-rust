@@ -29,7 +29,7 @@ pub struct Simulation {
     /// named like a pin need no entry.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub pins: BTreeMap<String, String>,
-    /// Parameters for this part, by name.
+    /// Parameters for this part, by name. Those of a `.model` are written into it.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, String>,
 }
@@ -130,6 +130,9 @@ impl Simulation {
             .iter()
             .map(|(k, v)| (element.as_ref().unwrap_or(k).clone(), v.clone()))
             .collect();
+        if !out.name.is_empty() && out.kind != "SUBCKT" {
+            out.params.clear();
+        }
         for (k, v) in &out.params {
             let odd = |s: &str| s.is_empty() || s.contains(['"', '\n', '\r', '|', ';']);
             if odd(k) || odd(v) || k.contains([' ', '=']) {
@@ -180,7 +183,17 @@ impl Simulation {
             return Err(Error::Invalid(format!("simulation: {}", r.message)));
         }
         // Only what the model needs goes along; mistakes elsewhere in the file do not matter.
-        let library = Library::parse(&whole.extract(&self.model)?)?;
+        let mut library = Library::parse(&whole.extract(&self.model)?)?;
+        // Not every simulator takes a `.model`'s parameters from the part, so they go into it.
+        let is_model = |l: &Library| {
+            l.model(&self.model)
+                .is_some_and(|m| m.kind != ModelKind::Subcircuit)
+        };
+        if is_model(&library) {
+            for (k, v) in &self.params {
+                library.set_param(&self.model, k, v)?;
+            }
+        }
         let mut errors = Vec::new();
         for r in library.check() {
             match r.severity {
@@ -326,6 +339,27 @@ gain = "2k"
             "{:?}",
             s.warnings
         );
+    }
+
+    #[test]
+    fn writes_parameters_into_a_model_line() {
+        let spec = r#"
+name = "D1"
+pins = [
+  { numbers = ["1"], name = "K", kind = "passive" },
+  { numbers = ["2"], name = "A", kind = "passive" },
+]
+[simulation]
+model = "DX"
+text = ".model DX D(IS=1e-14 RS=5)"
+params = { RS = "0.2" }
+"#;
+        let s = crate::symbol::build(&SymbolSpec::from_toml(spec).unwrap()).unwrap();
+        let m = s.symbol.simulation.unwrap();
+        assert_eq!(m.text, ".model DX D(IS=1e-14 RS=0.2)\n");
+        assert_eq!((m.kind.as_str(), m.file.as_str()), ("D", "DX.mdl"));
+        assert_eq!(m.params, []);
+        assert_eq!(m.nodes[0].pin.as_deref(), Some("2"));
     }
 
     #[test]
