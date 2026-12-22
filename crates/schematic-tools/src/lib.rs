@@ -3,6 +3,11 @@
 //! [`symbol`] draws a part's symbol from its pin list. The KiCad and Altium library writers
 //! are in `kicad-tools` and `altium-tools`; this crate never reads or writes files.
 
+#![cfg_attr(
+    not(test),
+    warn(clippy::print_stderr, clippy::print_stdout, clippy::unwrap_used)
+)]
+
 pub mod edit;
 pub mod ibis;
 pub mod simulation;
