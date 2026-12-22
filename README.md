@@ -56,6 +56,14 @@ they simulate. The netlists of KiCad 9, 10 and 11 were checked with subcircuits,
 plain elements, and simulated with ngspice. The Altium records follow those of real schematics and
 have not been opened in Altium Designer yet.
 
+On Windows 11, KiCad CLI 11.0.0-rc1 plotted eight generated symbols and exported a SPICE netlist
+from a project with spaces in its path. The netlist preserved the transistor pin map, reordered
+subcircuit nodes, an open node, gain parameters and R, L and C values. For the example amplifier,
+enable PSpice compatibility in ngspice 47 so that `LIMIT` clips the output as intended.
+
+`schtool models` lists and extracts nothing of a file with an encryption marker: it reports the
+file and line, and fails.
+
 SPICE, PSpice, LTspice and HSPICE files are read. Encrypted models are refused, since only the
 simulator they were made for can run them. IBIS files are read to check a pin table; they describe
 buffers for signal integrity and are not attached to symbols.

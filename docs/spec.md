@@ -92,6 +92,9 @@ keep the encoding, so bytes that no edit touches stay.
 ## Command line
 
 - Model files are read as UTF-8, UTF-16 with a byte-order mark, or else Windows-1252.
+- An encrypted file is refused: `schtool models` reports the file and the line of the encryption
+  marker, neither lists nor extracts a model of that file, and exits with 1. Other files of the
+  same run are still listed.
 - `schtool symbol` writes nothing unless every symbol can be added to every library named.
 - The model goes into a file beside the library, named after the model. A file that a spec of the
   run reads is never written over: the model then goes to `<symbol>.<model>` beside it. Any other

@@ -120,11 +120,10 @@ fn models_of(path: &str, name: Option<&str>) -> Result<String, String> {
     use std::fmt::Write as _;
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let library = Library::parse(&decode_text(&bytes)).map_err(|e| e.to_string())?;
-    let remarks = library.check();
+    if let Some(r) = library.encryption_error() {
+        return Err(format!("line {}: {}", r.line, r.message));
+    }
     if let Some(name) = name {
-        if let Some(r) = remarks.iter().find(|r| r.message.contains("encrypted")) {
-            return Err(format!("line {}: {}", r.line, r.message));
-        }
         return library.extract(name).map_err(|e| e.to_string());
     }
     let mut out = format!("{path}: {:?}\n", library.dialect());
@@ -135,7 +134,7 @@ fn models_of(path: &str, name: Option<&str>) -> Result<String, String> {
         };
         let _ = writeln!(out, "  {} ({kind}): {}", m.name, m.nodes.join(" "));
     }
-    for r in remarks {
+    for r in library.check() {
         let _ = writeln!(out, "  {:?}, line {}: {}", r.severity, r.line, r.message);
     }
     Ok(out)
