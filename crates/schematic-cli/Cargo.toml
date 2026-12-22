@@ -1,0 +1,18 @@
+[package]
+name = "schtool"
+description = "Command line front end of schematic-tools: symbols with simulation models, added to KiCad and Altium libraries"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+schematic-tools = { workspace = true }
+kicad-tools = { workspace = true }
+altium-tools = { workspace = true }
+
+[dev-dependencies]
+ecad-model = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,46 @@
+[workspace]
+resolver = "3"
+members = ["crates/schematic-tools", "crates/schematic-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Cargo cannot fetch git dependencies from SHA-256 repositories, so the ecosystem crates are
+# used from sibling checkouts (CI clones them next to this repository).
+ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model", version = "0.1.0", default-features = false }
+schematic-tools = { path = "crates/schematic-tools", version = "0.1.0" }
+kicad-tools = { path = "../kicad-tools-rust", version = "0.1.0" }
+altium-tools = { path = "../altium-tools-rust", version = "0.1.0" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = { version = "0.9", default-features = false, features = ["parse", "display", "serde", "std"] }
+
+[profile.dev]
+debug = 0
+incremental = true
+
+[profile.test]
+debug = 0
+incremental = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+similar_names = "allow"
+many_single_char_names = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"

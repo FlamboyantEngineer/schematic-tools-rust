@@ -1,0 +1,99 @@
+# TI TPS1689, an electronic fuse. The layout follows the application circuit of the datasheet
+# (section 8, figure 8-1); pins 17 and 21 are not drawn there. The types follow its pin table
+# (table 5-1), with open drain where the description says so.
+name = "TPS1689"
+description = "eFuse, 9-80 V, 20 A, PMBus telemetry and blackbox, LQFN-CLIP-23"
+datasheet = "https://www.ti.com/lit/gpn/tps1689"
+footprint = "Parts:QFN50P600X500X150-24N"
+keywords = ["efuse", "hot swap", "PMBus"]
+
+[fields]
+Manufacturer = "Texas Instruments"
+MPN = "TPS1689"
+
+[[units]]
+left = ["SCL", "SDA", "WP#", "-", "IN", "VDD", "EN/UVLO", "-", "SWEN", "NC"]
+right = ["ADDR0", "ADDR1", "AUX/GPIO2/EEDATA", "-", "OUT", "IREF", "TEMP/GPIO1/EECLK", "IMON", "-", "PGOOD", "SMBA/FLT"]
+bottom = ["GND", "ILIM", "DVDT"]
+
+[[pins]]
+numbers = ["1"]
+name = "ILIM"
+kind = "output"
+[[pins]]
+numbers = ["2"]
+name = "IMON"
+kind = "output"
+[[pins]]
+numbers = ["3"]
+name = "IREF"
+kind = "output"
+[[pins]]
+numbers = ["4"]
+name = "DVDT"
+kind = "output"
+[[pins]]
+numbers = ["5"]
+name = "GND"
+kind = "power_input"
+[[pins]]
+numbers = ["6"]
+name = "ADDR0"
+kind = "input"
+[[pins]]
+numbers = ["7", "8"]
+name = "OUT"
+kind = "power_output"
+[[pins]]
+numbers = ["9"]
+name = "VDD"
+kind = "power_input"
+[[pins]]
+numbers = ["10", "22", "23", "24"]
+name = "IN"
+kind = "power_input"
+[[pins]]
+numbers = ["11"]
+name = "SDA"
+kind = "bidirectional"
+[[pins]]
+numbers = ["12"]
+name = "SCL"
+kind = "input"
+[[pins]]
+numbers = ["13"]
+name = "~{SMBA}/~{FLT}"
+kind = "open_drain"
+[[pins]]
+numbers = ["14"]
+name = "AUX/GPIO2/EEDATA"
+kind = "bidirectional"
+[[pins]]
+numbers = ["15"]
+name = "TEMP/GPIO1/EECLK"
+kind = "bidirectional"
+[[pins]]
+numbers = ["16"]
+name = "EN/UVLO"
+kind = "input"
+[[pins]]
+numbers = ["17"]
+name = "NC"
+kind = "no_connect"
+[[pins]]
+numbers = ["18"]
+name = "ADDR1"
+kind = "input"
+[[pins]]
+numbers = ["19"]
+name = "PGOOD"
+kind = "open_drain"
+[[pins]]
+numbers = ["20"]
+name = "SWEN"
+kind = "bidirectional"
+[[pins]]
+numbers = ["21"]
+name = "WP#"
+kind = "input"
+inverted = true
