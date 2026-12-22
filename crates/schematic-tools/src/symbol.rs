@@ -18,6 +18,7 @@ use ecad_model::schematic::{
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
+use crate::simulation::Simulation;
 
 /// The pin grid, and the distance between neighbouring pins.
 const GRID: Coord = 2_540_000;
@@ -60,6 +61,9 @@ pub struct SymbolSpec {
     /// Where the pins go, one layout per unit. Empty: by function.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub units: Vec<Layout>,
+    /// The simulation model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simulation: Option<Simulation>,
 }
 
 /// One pin, or several package pins of the same name and net drawn as one.
@@ -218,7 +222,8 @@ impl<'a> Sides<'a> {
 ///
 /// # Errors
 /// When the spec has no name or pins, a pin has no number, two pins have the same number, or
-/// the layout names a pin that does not exist or places one twice.
+/// the layout names a pin that does not exist or places one twice; and when the simulation model
+/// does not go with the pins (see [`Simulation::resolve`]).
 pub fn build(spec: &SymbolSpec) -> Result<Symbol, Error> {
     let invalid = |s: String| Err(Error::Invalid(s));
     if spec.name.trim().is_empty() {
@@ -321,6 +326,11 @@ pub fn build(spec: &SymbolSpec) -> Result<Symbol, Error> {
         } else {
             property(key, value);
         }
+    }
+    if let Some(simulation) = &spec.simulation {
+        let (model, more) = simulation.resolve(spec)?;
+        symbol.simulation = Some(model);
+        warnings.extend(more);
     }
     Ok(Symbol { symbol, warnings })
 }

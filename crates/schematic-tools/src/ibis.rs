@@ -1,0 +1,157 @@
+//! IBIS files (`.ibs`): the pins of a component and the buffer behind each.
+//!
+//! IBIS describes input and output buffers for signal integrity, not what a part does, so it
+//! is read to understand it and to check a pin table, and is not attached to a symbol.
+
+use serde::Serialize;
+
+use crate::Error;
+
+/// An IBIS file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Ibis {
+    /// IBIS version.
+    pub version: String,
+    /// Components.
+    pub components: Vec<IbisComponent>,
+    /// Buffer models.
+    pub models: Vec<IbisModel>,
+}
+
+/// A component of an [`Ibis`] file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct IbisComponent {
+    /// Name.
+    pub name: String,
+    /// Manufacturer.
+    pub manufacturer: String,
+    /// Its pins.
+    pub pins: Vec<IbisPin>,
+}
+
+/// A pin of an [`IbisComponent`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct IbisPin {
+    /// Pin number.
+    pub number: String,
+    /// Signal name.
+    pub name: String,
+    /// The buffer model or model selector, or `POWER`, `GND` or `NC`.
+    pub model: String,
+}
+
+/// A buffer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct IbisModel {
+    /// Name.
+    pub name: String,
+    /// `Input`, `Output`, `I/O`, `3-state`, `Open_drain` and the like.
+    pub kind: String,
+    /// Typical, minimum and maximum supply voltage as written.
+    pub voltage: Vec<String>,
+    /// Whether the buffer inverts.
+    pub inverting: bool,
+}
+
+impl Ibis {
+    /// Reads an IBIS file.
+    ///
+    /// # Errors
+    /// When the text has no `[IBIS Ver]`.
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        let mut out = Self::default();
+        let mut section = String::new();
+        let mut comment = '|';
+        for raw in text.lines() {
+            let line = raw.split(comment).next().unwrap_or_default().trim();
+            if let Some((keyword, rest)) = line.strip_prefix('[').and_then(|l| l.split_once(']')) {
+                section = keyword.to_lowercase().replace('_', " ");
+                let value = rest.trim().to_owned();
+                match section.as_str() {
+                    "ibis ver" => out.version = value,
+                    "comment char" => {
+                        comment = value.chars().next().unwrap_or(comment);
+                    }
+                    "component" => out.components.push(IbisComponent {
+                        name: value,
+                        ..IbisComponent::default()
+                    }),
+                    "manufacturer" => {
+                        if let Some(c) = out.components.last_mut() {
+                            c.manufacturer = value;
+                        }
+                    }
+                    "model" => out.models.push(IbisModel {
+                        name: value,
+                        ..IbisModel::default()
+                    }),
+                    "voltage range" => {
+                        if let Some(m) = out.models.last_mut() {
+                            m.voltage = value.split_whitespace().map(str::to_owned).collect();
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            let words: Vec<&str> = line.split_whitespace().collect();
+            match (section.as_str(), words.as_slice()) {
+                ("pin", [number, name, model, ..]) => {
+                    if let Some(c) = out.components.last_mut() {
+                        c.pins.push(IbisPin {
+                            number: (*number).to_owned(),
+                            name: (*name).to_owned(),
+                            model: (*model).to_owned(),
+                        });
+                    }
+                }
+                ("model", [key, value, ..]) => {
+                    if let Some(m) = out.models.last_mut() {
+                        if key.eq_ignore_ascii_case("Model_type") {
+                            (*value).clone_into(&mut m.kind);
+                        } else if key.eq_ignore_ascii_case("Polarity") {
+                            m.inverting = value.eq_ignore_ascii_case("Inverting");
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if out.version.is_empty() {
+            return Err(Error::Parse("this is not an IBIS file".to_owned()));
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_pins_and_buffers() {
+        let text = "\
+[IBIS Ver] 4.2 | version
+[Comment char] #_char
+[Component] BUF1
+[Manufacturer] Example
+[Pin] signal_name model_name R_pin L_pin C_pin
+1 VCC POWER
+2 ~OE IN1 5m 2n NA # enable
+[Model] IN1
+Model_type Input
+Polarity Inverting
+[Voltage Range] 3.3V 3.0V 3.6V
+[GND Clamp]
+-5 -50m NA NA
+[End]
+";
+        let i = Ibis::parse(text).unwrap();
+        assert_eq!(i.components[0].name, "BUF1");
+        assert_eq!(i.components[0].pins.len(), 2);
+        assert_eq!(i.components[0].pins[1].name, "~OE");
+        assert_eq!(i.models[0].voltage, ["3.3V", "3.0V", "3.6V"]);
+        assert!(i.models[0].inverting);
+        assert!(Ibis::parse("hello").is_err());
+    }
+}
