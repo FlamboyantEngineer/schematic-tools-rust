@@ -20,6 +20,7 @@ A spec (TOML or JSON) lists every pin with its number, name and type; see
 function: inputs left, outputs right, supplies on top, grounds at the bottom. With `units` they go
 where the datasheet's own symbol has them. Active-low pins get an overbar (`~{NAME}`) or a bubble
 (`inverted`). The result warns about types or inversions that do not go with a pin's name.
+A pin without a name, as on most connectors, is named by its number: 1, 2, 3.
 
 ## Simulation models
 

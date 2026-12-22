@@ -73,7 +73,9 @@ pub struct PinSpec {
     /// Package pin numbers. More than one number means pins joined inside the package, or that
     /// must be tied together: they are stacked and the first number is shown.
     pub numbers: Vec<String>,
-    /// The name, with `~{…}` around text that has an overbar.
+    /// The name, with `~{…}` around text that has an overbar. Without one, as on most connectors,
+    /// the pin is named by its first number (see [`PinSpec::label`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
     /// What the pin does electrically. A spec has to say it for every pin, because rule checks
     /// rely on it.
@@ -156,6 +158,16 @@ pub struct Layout {
     /// Pins at the bottom, from the left.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bottom: Vec<String>,
+}
+
+impl PinSpec {
+    /// The name the symbol shows: the pin's own, or its first number when it has none.
+    pub fn label(&self) -> &str {
+        match self.name.trim() {
+            "" => self.numbers.first().map_or("", |n| n.trim()),
+            name => name,
+        }
+    }
 }
 
 impl SymbolSpec {
@@ -339,19 +351,29 @@ pub fn build(spec: &SymbolSpec) -> Result<Symbol, Error> {
 fn check_pins(spec: &SymbolSpec) -> Vec<String> {
     let mut out = Vec::new();
     for p in &spec.pins {
-        let name = plain(&p.name);
+        let name = plain(p.label());
         let pin = format!("pin {} ({name})", p.numbers.join(", "));
         let supply = matches!(
             p.kind,
             PinKind::PowerInput | PinKind::PowerOutput | PinKind::Passive
         );
-        if (is_ground(&p.name) || is_supply(&name)) && !supply {
+        if (is_ground(p.label()) || is_supply(&name)) && !supply {
             out.push(format!("{pin} looks like a supply but is not a power pin"));
         }
         let unconnected = matches!(name.to_ascii_uppercase().as_str(), "NC" | "N/C" | "N.C.");
         if unconnected && p.kind != PinKind::NoConnect {
             out.push(format!(
                 "{pin} is not of the type no_connect; keep it so only if it has to be wired"
+            ));
+        }
+        let bare = |s: &str| s.replace(['_', '-', ' '], "").to_ascii_lowercase();
+        if p.numbers
+            .iter()
+            .any(|n| bare(&name) == bare(&format!("pin{n}")))
+        {
+            out.push(format!(
+                "{pin} only repeats its number; leave the name out to call it {}",
+                p.numbers[0]
             ));
         }
         let marked = p.inverted || p.name.contains("~{");
@@ -387,7 +409,7 @@ fn is_active_low(name: &str, spec: &SymbolSpec) -> bool {
     if let Some(base) = name.strip_suffix("_N").or_else(|| name.strip_suffix("_n")) {
         // The other half of a differential pair is no inversion.
         return !spec.pins.iter().any(|p| {
-            let other = plain(&p.name);
+            let other = plain(p.label());
             other.eq_ignore_ascii_case(&format!("{base}_P"))
         });
     }
@@ -409,7 +431,7 @@ fn is_ground(name: &str) -> bool {
 /// The side a pin's function gives it.
 fn usual_edge(p: &PinSpec) -> Edge {
     p.side.unwrap_or(match p.kind {
-        PinKind::PowerInput | PinKind::Passive if is_ground(&p.name) => Edge::Bottom,
+        PinKind::PowerInput | PinKind::Passive if is_ground(p.label()) => Edge::Bottom,
         PinKind::PowerInput => Edge::Top,
         PinKind::Input | PinKind::NoConnect => Edge::Left,
         _ => Edge::Right,
@@ -487,7 +509,7 @@ fn placed<'a>(spec: &'a SymbolSpec, warnings: &mut Vec<String>) -> Result<Vec<Si
                 let any_number = spec.pins.iter().any(by_number);
                 let mut found = false;
                 for (p, used) in spec.pins.iter().zip(&mut used) {
-                    if !(by_number(p) || !any_number && plain(&p.name) == plain(entry)) {
+                    if !(by_number(p) || !any_number && plain(p.label()) == plain(entry)) {
                         continue;
                     }
                     if *used {
@@ -520,7 +542,7 @@ fn placed<'a>(spec: &'a SymbolSpec, warnings: &mut Vec<String>) -> Result<Vec<Si
         warnings.push(format!(
             "pin {} ({}) is not in the layout; it was added where its function puts it",
             p.numbers.join(", "),
-            p.name
+            p.label()
         ));
     }
     Ok(units)
@@ -554,7 +576,7 @@ fn draw(sides: &Sides, length: Coord, designator: &str, value: &str) -> Body {
             .flatten()
             .map(|p| {
                 let clock = if p.clock { TEXT } else { 0 };
-                NAME_OFFSET + clock + plain(&p.name).chars().count() as Coord * CHAR
+                NAME_OFFSET + clock + plain(p.label()).chars().count() as Coord * CHAR
             })
             .max()
             .unwrap_or(0)
@@ -675,7 +697,7 @@ fn stack(out: &mut Vec<Pin>, p: &PinSpec, position: Point, direction: f64, lengt
         let drives = matches!(p.kind, PinKind::Output | PinKind::PowerOutput);
         out.push(Pin {
             number: number.trim().to_owned(),
-            name: p.name.trim().to_owned(),
+            name: p.label().to_owned(),
             position,
             direction,
             length,
@@ -897,6 +919,28 @@ mod tests {
         assert_eq!(warnings(pair.into()), Vec::<String>::new());
         let missing = r#"{"name":"A","pins":[{"numbers":["1"],"name":"IN"}]}"#;
         assert!(SymbolSpec::from_json(missing).is_err(), "no type");
+    }
+
+    #[test]
+    fn pins_without_a_name_are_named_by_their_number() {
+        let text = r#"{"name":"CONN","reference":"J","pins":[
+            {"numbers":["1"],"kind":"passive"},
+            {"numbers":["2"],"name":" ","kind":"passive"},
+            {"numbers":["3","4"],"kind":"passive"},
+            {"numbers":["MP"],"name":"SHIELD","kind":"passive"}],
+            "units":[{"left":["1","2","3","SHIELD"]}]}"#;
+        let made = build(&SymbolSpec::from_json(text).unwrap()).unwrap();
+        assert!(made.warnings.is_empty(), "{:?}", made.warnings);
+        let names: Vec<&str> = made.symbol.pins.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["1", "2", "3", "3", "SHIELD"]);
+        for name in ["Pin_1", "PIN1", "Pin 1"] {
+            let spec = SymbolSpec {
+                pins: vec![pin("1", name, PinKind::Passive)],
+                ..part()
+            };
+            let w = build(&spec).unwrap().warnings;
+            assert!(w.len() == 1 && w[0].contains("leave the name out"), "{w:?}");
+        }
     }
 
     #[test]

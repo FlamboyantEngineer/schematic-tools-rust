@@ -115,7 +115,7 @@ impl Simulation {
                     .iter()
                     .any(|n| out.nodes.iter().any(|m| m.pin.as_ref() == Some(n)))
             })
-            .map(|p| format!("{} ({})", p.numbers.join(", "), p.name))
+            .map(|p| format!("{} ({})", p.numbers.join(", "), p.label()))
             .collect();
         if !open.is_empty() {
             warnings.push(format!(
@@ -279,7 +279,7 @@ fn same_name(spec: &SymbolSpec, name: &str) -> Option<String> {
     let mut found = spec
         .pins
         .iter()
-        .filter(|p| !name.is_empty() && plain(&p.name) == name);
+        .filter(|p| !name.is_empty() && plain(p.label()) == name);
     let pin = found.next()?;
     found
         .next()
