@@ -224,7 +224,7 @@ impl Library {
     /// Reads a SPICE file.
     ///
     /// # Errors
-    /// When the file is binary or encrypted. Anything else reads; [`Self::check`] has the rest.
+    /// When the file is binary. [`Self::check`] reports encryption markers and syntax errors.
     pub fn parse(text: &str) -> Result<Self, Error> {
         let start = text.get(..text.floor_char_boundary(4096)).unwrap_or(text);
         if start.contains('\0') || start.starts_with("<Binary File>") {
@@ -714,9 +714,30 @@ impl Library {
         found
     }
 
+    /// The first encryption marker, if any. Check before using a model or printing its text.
+    pub fn encryption_error(&self) -> Option<Remark> {
+        let i = (0..self.ranges.len()).find(|i| {
+            let line = self.raw(*i).to_ascii_lowercase();
+            line.contains("$cdnencstart")
+                || line.contains("ltspice encrypted")
+                || line.trim_start().starts_with(".prot")
+        })?;
+        Some(Remark {
+            severity: Severity::Error,
+            line: i + 1,
+            message:
+                "the model is encrypted: only the simulator it was made for can run it. Ask the \
+                 manufacturer for an unencrypted model, or write a behavioural one"
+                    .to_owned(),
+        })
+    }
+
     /// What to know before using the file: syntax errors, models that are missing, and what
     /// KiCad's ngspice or Altium's simulator reads differently.
     pub fn check(&self) -> Vec<Remark> {
+        if let Some(error) = self.encryption_error() {
+            return vec![error];
+        }
         let mut out = Vec::new();
         let mut say = |severity: Severity, line: usize, message: String| {
             out.push(Remark {
@@ -725,22 +746,6 @@ impl Library {
                 message,
             });
         };
-        let encrypted = (0..self.ranges.len()).find(|i| {
-            let line = self.raw(*i).to_ascii_lowercase();
-            line.contains("$cdnencstart")
-                || line.contains("ltspice encrypted")
-                || line.trim_start().starts_with(".prot")
-        });
-        if let Some(i) = encrypted {
-            say(
-                Severity::Error,
-                i + 1,
-                "the model is encrypted: only the simulator it was made for can run it. Ask the \
-                 manufacturer for an unencrypted model, or write a behavioural one"
-                    .to_owned(),
-            );
-            return out;
-        }
         let mut open: Vec<(usize, &str)> = Vec::new();
         for line in &self.lines {
             let at = line.span.0 + 1;

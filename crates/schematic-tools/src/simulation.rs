@@ -175,11 +175,7 @@ impl Simulation {
             ));
         }
         let whole = Library::parse(&self.text)?;
-        if let Some(r) = whole
-            .check()
-            .iter()
-            .find(|r| r.message.contains("encrypted"))
-        {
+        if let Some(r) = whole.encryption_error() {
             return Err(Error::Invalid(format!("simulation: {}", r.message)));
         }
         // Only what the model needs goes along; mistakes elsewhere in the file do not matter.
