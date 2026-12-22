@@ -28,6 +28,9 @@ A pin has `numbers` (several are drawn stacked as one pin), `name`, `kind`, and 
 - A pin without a name is named by its first number.
 - Of a stack only the first pin is shown. The hidden ones of an output or a supply are passive:
   KiCad would join a hidden power input to the global net of its name.
+- Blanks around a pin number mean nothing; a number with a blank inside is refused.
+- In a layout, what is the number of one pin and the name of another (a ball `A1` and an address
+  `A1`) means the number, with a warning unless the other pin has its own entry.
 
 ## Edits
 
@@ -46,7 +49,9 @@ A pin has `numbers` (several are drawn stacked as one pin), `name`, `kind`, and 
 - Every node goes to a pin: by name when they agree, else by `pins`. An empty pin leaves the node
   open. A node without either is an error.
 - The result holds the chosen model and what it uses, no more.
-- Encrypted models are refused.
+- Encrypted models are refused, and so is a model that several HSPICE `.lib` sections define.
+- What is the number of one pin and the name of another means the number, with a warning.
+- A `µ` in a value gives a warning, since not every simulator reads it as micro.
 
 ## SPICE files
 
