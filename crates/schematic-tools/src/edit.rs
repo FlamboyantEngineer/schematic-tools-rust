@@ -7,7 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ecad_model::geometry::{Coord, Point, Shape, mm, to_mm};
-use ecad_model::schematic::{Pin, PinDecoration, PinElectrical, SchGraphic, SchSymbol};
+use ecad_model::schematic::{
+    Field, FieldRole, Pin, PinDecoration, PinElectrical, SchGraphic, SchSymbol,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
@@ -39,7 +41,8 @@ pub struct SymbolEdit {
     /// Address of the datasheet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub datasheet: Option<String>,
-    /// Other fields to set, or with `None` to remove.
+    /// Other fields to set, or with `None` to remove. The symbol's own reference, value and
+    /// footprint can be given here too, by the name the symbol has for them.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub fields: BTreeMap<String, Option<String>>,
     /// Pins to change.
@@ -65,7 +68,8 @@ pub struct PinEdit {
     /// The new number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_number: Option<String>,
-    /// The name, with `~{…}` around text that has an overbar.
+    /// The name, with `~{…}` around text that has an overbar; the number when empty. A pin that
+    /// is named by its number gets the new number as its name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// What the pin does electrically.
@@ -116,12 +120,14 @@ pub struct NewPin {
 /// One unit's pins and drawing.
 type Unit<'a> = (u32, &'a mut Vec<Pin>, &'a mut Vec<SchGraphic>);
 
-fn units(s: &mut SchSymbol) -> Vec<Unit<'_>> {
+/// Every unit, and the fields that all of them share.
+fn units(s: &mut SchSymbol) -> (Vec<Unit<'_>>, &mut [Field]) {
     let first = (s.unit.max(1), &mut s.pins, &mut s.graphics);
     let others = s.other_units.iter_mut();
-    std::iter::once(first)
+    let units = std::iter::once(first)
         .chain(others.map(|u| (u.unit, &mut u.pins, &mut u.graphics)))
-        .collect()
+        .collect();
+    (units, &mut s.fields)
 }
 
 /// Every unit's number and pins.
@@ -189,14 +195,26 @@ fn marks(d: PinDecoration) -> (bool, bool) {
 }
 
 /// The body: the largest rectangle of a unit.
+fn body_index(graphics: &[SchGraphic]) -> Option<usize> {
+    let area = |g: &SchGraphic| match &g.shape {
+        Shape::Rect { min, max, .. } => {
+            Some(i128::from((max.x - min.x).abs()) * i128::from((max.y - min.y).abs()))
+        }
+        _ => None,
+    };
+    let sized = graphics.iter().enumerate();
+    sized
+        .filter_map(|(i, g)| Some((i, area(g)?)))
+        .max_by_key(|(_, area)| *area)
+        .map(|(i, _)| i)
+}
+
 fn body(graphics: &mut [SchGraphic]) -> Option<(&mut Point, &mut Point)> {
-    graphics
-        .iter_mut()
-        .filter_map(|g| match &mut g.shape {
-            Shape::Rect { min, max, .. } => Some((min, max)),
-            _ => None,
-        })
-        .max_by_key(|(a, b)| i128::from((b.x - a.x).abs()) * i128::from((b.y - a.y).abs()))
+    let i = body_index(graphics)?;
+    match &mut graphics[i].shape {
+        Shape::Rect { min, max, .. } => Some((min, max)),
+        _ => None,
+    }
 }
 
 /// The next free place on a side of a unit, one grid step after the last pin there, and the
@@ -258,38 +276,70 @@ fn free_place(pins: &[Pin], graphics: &mut [SchGraphic], to: Edge) -> Option<(Po
     Some((at, length))
 }
 
-/// Makes the body long enough for a pin's row or column. The pins on an edge that moves go with
-/// it, or they would end inside the body.
-fn grow(pins: &mut [Pin], graphics: &mut [SchGraphic], pin: &Pin) {
-    let Some((a, b)) = body(graphics) else {
+/// Makes the body of unit `k` long enough for a pin's row or column. What is at or beyond an edge
+/// that moves goes with it: the pins there, or they would end inside the body, and the visible
+/// fields, or they would lie over it. Another unit with the same rectangle changes alike, since
+/// the units of a KiCad symbol can share it.
+fn grow(units: &mut [Unit<'_>], fields: &mut [Field], k: usize, pin: &Pin) {
+    let upright = matches!(side(pin), Edge::Left | Edge::Right);
+    let axis = |p: Point| if upright { p.y } else { p.x };
+    let shift = |p: &mut Point, by: Coord| {
+        if upright {
+            p.y += by;
+        } else {
+            p.x += by;
+        }
+    };
+    let Some(own) = body_index(units[k].2) else {
         return;
     };
-    let room = GRID / 2;
-    // By how much the lower and the higher edge move.
-    let stretch = |a: &mut Coord, b: &mut Coord, at: Coord| {
-        let (low, high) = if a < b { (a, b) } else { (b, a) };
-        let was = (*low, *high);
-        if at - room < *low {
-            *low = at - GRID;
-        }
-        if at + room > *high {
-            *high = at + GRID;
-        }
-        (*low - was.0, *high - was.1)
+    let old = units[k].2[own].clone();
+    let mut new = old.clone();
+    let Shape::Rect { min, max, .. } = &mut new.shape else {
+        return;
     };
-    let upright = matches!(side(pin), Edge::Left | Edge::Right);
-    let (low, high) = if upright {
-        stretch(&mut a.y, &mut b.y, pin.position.y)
+    let (a, b) = if axis(*min) < axis(*max) {
+        (min, max)
     } else {
-        stretch(&mut a.x, &mut b.x, pin.position.x)
+        (max, min)
     };
-    for p in pins {
-        match (upright, side(p)) {
-            (true, Edge::Bottom) => p.position.y += low,
-            (true, Edge::Top) => p.position.y += high,
-            (false, Edge::Left) => p.position.x += low,
-            (false, Edge::Right) => p.position.x += high,
-            _ => {}
+    let (low, high) = (axis(*a), axis(*b));
+    let (at, room) = (axis(pin.position), GRID / 2);
+    // By how much the lower and the higher edge move.
+    let down = if at - room < low { at - GRID - low } else { 0 };
+    let up = if at + room > high {
+        at + GRID - high
+    } else {
+        0
+    };
+    if (down, up) == (0, 0) {
+        return;
+    }
+    shift(a, down);
+    shift(b, up);
+    for (i, (_, pins, graphics)) in units.iter_mut().enumerate() {
+        let place = if i == k {
+            Some(own)
+        } else {
+            graphics.iter().position(|g| *g == old)
+        };
+        let Some(place) = place else { continue };
+        let is_body = body_index(graphics) == Some(place);
+        graphics[place] = new.clone();
+        for p in pins.iter_mut().filter(|_| is_body) {
+            match (upright, side(p)) {
+                (true, Edge::Bottom) | (false, Edge::Left) => shift(&mut p.position, down),
+                (true, Edge::Top) | (false, Edge::Right) => shift(&mut p.position, up),
+                _ => {}
+            }
+        }
+    }
+    for f in fields.iter_mut().filter(|f| f.text.visible) {
+        let at = axis(f.text.position);
+        if at <= low {
+            shift(&mut f.text.position, down);
+        } else if at >= high {
+            shift(&mut f.text.position, up);
         }
     }
 }
@@ -298,10 +348,11 @@ fn grow(pins: &mut [Pin], graphics: &mut [SchGraphic], pin: &Pin) {
 ///
 /// # Errors
 /// When the edit names a pin that does not exist, gives two pins one number, leaves no place for
-/// a pin, or the simulation model does not go with the pins.
+/// a pin, removes the reference or the value, or the simulation model does not go with the pins.
 pub fn apply(before: &SchSymbol, edit: &SymbolEdit) -> Result<(SchSymbol, Vec<String>), Error> {
     let mut s = before.clone();
     let mut warnings = Vec::new();
+    let edit = &own_fields(before, edit, &mut warnings)?;
     if let Some(name) = &edit.name {
         let name = SymbolSpec {
             name: name.clone(),
@@ -328,8 +379,9 @@ pub fn apply(before: &SchSymbol, edit: &SymbolEdit) -> Result<(SchSymbol, Vec<St
     if let Some(footprint) = &edit.footprint {
         s.footprint = (!footprint.trim().is_empty()).then(|| footprint.trim().to_owned());
     }
+    show_members(before, &mut s);
     set_fields(&mut s, edit);
-    change_pins(&mut s, edit)?;
+    change_pins(&mut s, edit, &mut warnings)?;
     if let Some(simulation) = &edit.simulation {
         let (model, more) = simulation.resolve(&describe(&s))?;
         s.simulation = Some(model);
@@ -344,7 +396,8 @@ pub fn apply(before: &SchSymbol, edit: &SymbolEdit) -> Result<(SchSymbol, Vec<St
     };
     let mut moved: Vec<String> = Vec::new();
     for ((_, old), (_, new)) in pins_of(before).zip(pins_of(&s)) {
-        for p in old.iter().filter(|p| !asked(&p.number)) {
+        let gone = |n: &String| edit.remove_pins.contains(n);
+        for p in old.iter().filter(|p| !asked(&p.number) && !gone(&p.number)) {
             let stays = |q: &Pin| q.position == p.position;
             if new.iter().any(|q| q.name == p.name && side(q) == side(p)) && !new.iter().any(stays)
             {
@@ -377,6 +430,104 @@ pub fn apply(before: &SchSymbol, edit: &SymbolEdit) -> Result<(SchSymbol, Vec<St
     Ok((s, warnings))
 }
 
+/// The name of the symbol's own field for a role: Altium calls the reference `Designator` and the
+/// value `Comment`, and can have parameters with KiCad's names beside them.
+fn own_name(s: &SchSymbol, role: FieldRole) -> Option<&'static str> {
+    let has = |name: &str| s.fields.iter().any(|f| f.name == name);
+    let altium = !has("Reference") && (has("Designator") || has("Comment") && !has("Value"));
+    match role {
+        FieldRole::Reference => Some(if altium { "Designator" } else { "Reference" }),
+        FieldRole::Value => Some(if altium { "Comment" } else { "Value" }),
+        // A parameter of this name does not choose the footprint in Altium.
+        FieldRole::Footprint if altium && has("Footprint") => None,
+        FieldRole::Footprint => Some("Footprint"),
+        _ => None,
+    }
+}
+
+/// Whether `name` is the symbol's own field for its role.
+fn is_own(s: &SchSymbol, name: &str) -> bool {
+    own_name(s, FieldRole::from_name(name)).is_some_and(|own| own.eq_ignore_ascii_case(name.trim()))
+}
+
+/// The edit with the symbol's own fields taken out of `fields` and put where they belong.
+fn own_fields(
+    s: &SchSymbol,
+    edit: &SymbolEdit,
+    warnings: &mut Vec<String>,
+) -> Result<SymbolEdit, Error> {
+    let mut out = edit.clone();
+    for (key, value) in &edit.fields {
+        let role = FieldRole::from_name(key);
+        if !is_own(s, key) {
+            let new = !s.properties.contains_key(key) && value.is_some();
+            if new && let Some(own) = own_name(s, role) {
+                warnings.push(format!(
+                    "{key} was added as one more field; the symbol's own is {own}"
+                ));
+            }
+            continue;
+        }
+        let (what, member) = match role {
+            FieldRole::Reference => ("reference", &mut out.reference),
+            FieldRole::Value => ("value", &mut out.value),
+            _ => ("footprint", &mut out.footprint),
+        };
+        let value = match value {
+            Some(value) => value.clone(),
+            None if role == FieldRole::Footprint => String::new(),
+            None => return invalid(format!("a symbol cannot be without its {key}")),
+        };
+        if member.as_ref().is_some_and(|m| *m != value) {
+            return invalid(format!("`{what}` and the field {key} say different things"));
+        }
+        *member = Some(value);
+        out.fields.remove(key);
+    }
+    Ok(out)
+}
+
+/// Shows a changed reference, value and footprint in the fields drawn for them. A field with
+/// another text than its value, such as Altium's `=Value`, stays.
+fn show_members(before: &SchSymbol, s: &mut SchSymbol) {
+    let texts = |s: &SchSymbol| {
+        let footprint = s.footprint.clone().unwrap_or_default();
+        [s.designator.clone(), s.value.clone(), footprint]
+    };
+    let roles = [FieldRole::Reference, FieldRole::Value, FieldRole::Footprint];
+    for ((role, old), new) in roles.into_iter().zip(texts(before)).zip(texts(s)) {
+        let Some(own) = own_name(before, role).filter(|_| old != new) else {
+            continue;
+        };
+        for f in &mut s.fields {
+            if f.name.eq_ignore_ascii_case(own) && f.text.text == old {
+                f.text.text.clone_from(&new);
+            }
+        }
+        for (key, value) in &mut s.properties {
+            if key.eq_ignore_ascii_case(own) && *value == old {
+                value.clone_from(&new);
+            }
+        }
+    }
+}
+
+/// The names under which readers and tools keep the description, the ones that writers take
+/// first in front.
+const DESCRIPTIONS: [&str; 4] = [
+    "COMPONENTDESCRIPTION",
+    "Description",
+    "description",
+    "ki_description",
+];
+
+/// Whether two names are the same field. The tools differ in how they capitalize the usual ones,
+/// and readers add copies under a common name.
+fn same_field(a: &str, b: &str) -> bool {
+    let description = |k: &str| DESCRIPTIONS.iter().any(|d| d.eq_ignore_ascii_case(k));
+    a.eq_ignore_ascii_case(b) || description(a) && description(b)
+}
+
 fn set_fields(s: &mut SchSymbol, edit: &SymbolEdit) {
     let mut changes: Vec<(&str, Option<&str>)> = Vec::new();
     if let Some(text) = &edit.description {
@@ -388,30 +539,78 @@ fn set_fields(s: &mut SchSymbol, edit: &SymbolEdit) {
     let fields = edit.fields.iter();
     changes.extend(fields.map(|(k, v)| (k.as_str(), v.as_deref())));
     for (key, value) in changes {
-        // The tools differ in how they capitalize the usual ones.
-        let same = |k: &&String| k.eq_ignore_ascii_case(key);
-        let own = s.properties.keys().find(same).cloned();
-        let own = own.unwrap_or_else(|| key.to_owned());
-        match value {
-            Some(value) => {
-                s.properties.insert(own.clone(), value.to_owned());
-            }
-            None => {
-                s.properties.remove(&own);
-            }
+        let Some(value) = value else {
+            s.properties.retain(|k, _| !same_field(k, key));
+            s.fields.retain(|f| !same_field(&f.name, key));
+            continue;
+        };
+        let mut found = false;
+        for (_, old) in s.properties.iter_mut().filter(|(k, _)| same_field(k, key)) {
+            value.clone_into(old);
+            found = true;
         }
-        match value {
-            Some(value) => {
-                for f in s.fields.iter_mut().filter(|f| f.name == own) {
-                    value.clone_into(&mut f.text.text);
-                }
-            }
-            None => s.fields.retain(|f| f.name != own),
+        if !found {
+            s.properties.insert(key.to_owned(), value.to_owned());
+        }
+        for f in s.fields.iter_mut().filter(|f| same_field(&f.name, key)) {
+            value.clone_into(&mut f.text.text);
         }
     }
 }
 
-fn change_pins(s: &mut SchSymbol, edit: &SymbolEdit) -> Result<(), Error> {
+/// Where a pin of the changed symbol comes from.
+#[derive(PartialEq)]
+enum Origin {
+    /// It had this number.
+    Was(String),
+    /// It is the edit's new pin of this index.
+    New(usize),
+}
+
+/// A number for a pin, without blanks around it.
+fn new_number(pin: &str, number: &str) -> Result<String, Error> {
+    let number = number.trim();
+    if number.is_empty() {
+        return invalid(format!("{pin} needs a number"));
+    }
+    if number.contains(char::is_whitespace) {
+        return invalid(format!("pin number {number:?} has a blank in it"));
+    }
+    Ok(number.to_owned())
+}
+
+/// Refuses a number that the edit gives to different pins. Pins that had one number before may
+/// go on so, and one pin can be in several units.
+fn check_numbers(units: &[Unit<'_>], origins: &[Vec<Origin>]) -> Result<(), Error> {
+    let mut seen: BTreeMap<&str, Vec<(usize, &Pin, &Origin)>> = BTreeMap::new();
+    for (k, ((_, pins, _), from)) in units.iter().zip(origins).enumerate() {
+        for (p, origin) in pins.iter().zip(from) {
+            let same = seen.entry(&p.number).or_default();
+            let shared = |(unit, q, was): &(usize, &Pin, &Origin)| {
+                **was == *origin
+                    || *unit != k
+                        && (&q.name, q.position, side(q)) == (&p.name, p.position, side(p))
+            };
+            if !same.iter().all(shared) {
+                return invalid(format!("pin number {} is used twice", p.number));
+            }
+            // One of each origin and unit is enough to compare with.
+            if !same
+                .iter()
+                .any(|(unit, _, was)| *unit == k && **was == *origin)
+            {
+                same.push((k, p, origin));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn change_pins(
+    s: &mut SchSymbol,
+    edit: &SymbolEdit,
+    warnings: &mut Vec<String>,
+) -> Result<(), Error> {
     let places = edit.pins.iter().map(|p| (&p.number, p.at));
     for (n, at) in places.chain(edit.add_pins.iter().map(|p| (&p.number, p.at))) {
         // A place farther out than any sheet is a mistake, and could overflow.
@@ -432,17 +631,7 @@ fn change_pins(s: &mut SchSymbol, edit: &SymbolEdit) -> Result<(), Error> {
             ));
         }
     }
-    // Some libraries give several pins one number; those may stay.
-    let doubled: BTreeSet<String> = pins_of(s)
-        .flat_map(|(_, pins)| {
-            let twice = pins.iter().enumerate().filter(|(i, p)| {
-                let before = &pins[..*i];
-                before.iter().any(|q| q.number == p.number)
-            });
-            twice.map(|(_, p)| p.number.clone()).collect::<Vec<_>>()
-        })
-        .collect();
-    let mut all = units(s);
+    let (mut all, fields) = units(s);
     for (_, pins, _) in &mut all {
         pins.retain(|p| !edit.remove_pins.contains(&p.number));
     }
@@ -451,54 +640,63 @@ fn change_pins(s: &mut SchSymbol, edit: &SymbolEdit) -> Result<(), Error> {
         .iter()
         .map(|(_, pins, _)| pins.iter().map(|p| p.number.clone()).collect())
         .collect();
+    let moves = |p: &PinEdit| p.side.is_some() || p.at.is_some();
     for e in &edit.pins {
-        for (k, (_, pins, graphics)) in all.iter_mut().enumerate() {
-            let Some(i) = numbers[k].iter().position(|n| *n == e.number) else {
-                continue;
-            };
-            if let Some(to) = e.side
-                && e.at.is_none()
-                && side(&pins[i]) != to
-            {
-                let Some((at, _)) = free_place(pins, graphics, to) else {
-                    return invalid(format!(
-                        "say `at` for pin {}: the symbol has no body",
-                        e.number
-                    ));
-                };
-                pins[i].position = at;
+        for k in 0..all.len() {
+            // Some libraries give several pins one number: they are one pin of the package.
+            let places = numbers[k].iter().enumerate();
+            let places: Vec<usize> = places
+                .filter(|(_, n)| **n == e.number)
+                .map(|(i, _)| i)
+                .collect();
+            if places.len() > 1 {
+                warnings.push(format!(
+                    "{} pins have the number {}; all of them changed",
+                    places.len(),
+                    e.number
+                ));
             }
-            let pin = &mut pins[i];
-            if let Some(n) = &e.new_number {
-                pin.number.clone_from(n);
-            }
-            if let Some(n) = &e.name {
-                pin.name.clone_from(n);
-            }
-            if let Some(kind) = e.kind {
-                pin.electrical = electrical(kind);
-            }
-            decorate(pin, e.inverted, e.clock);
-            if let Some(to) = e.side {
-                pin.direction = direction(to);
-            }
-            if let Some([x, y]) = e.at {
-                pin.position = Point::new(mm(x), mm(y));
-            }
-            if e.side.is_some() || e.at.is_some() {
-                let pin = pin.clone();
-                grow(pins, graphics, &pin);
+            for i in places {
+                let before = all[k].1[i].clone();
+                change_pin(&mut all[k], i, e, warnings)?;
+                if !moves(e) {
+                    continue;
+                }
+                let pin = all[k].1[i].clone();
+                if pin.position != before.position {
+                    let under = all[k].1.iter().zip(&numbers[k]).filter(|(q, n)| {
+                        q.hidden
+                            && q.position == before.position
+                            && q.name == before.name
+                            && !edit.pins.iter().any(|e| moves(e) && e.number == **n)
+                    });
+                    let under: Vec<&str> = under.map(|(_, n)| n.as_str()).collect();
+                    if !under.is_empty() {
+                        warnings.push(format!(
+                            "hidden pin {} stays where pin {} was; move it too",
+                            under.join(", "),
+                            e.number
+                        ));
+                    }
+                }
+                grow(&mut all, fields, k, &pin);
             }
         }
     }
-    for new in &edit.add_pins {
+    let mut origins: Vec<Vec<Origin>> = numbers
+        .into_iter()
+        .map(|unit| unit.into_iter().map(Origin::Was).collect())
+        .collect();
+    for (index, new) in edit.add_pins.iter().enumerate() {
+        let number = new_number("a new pin", &new.number)?;
         let count = all.len();
         let unit = new.unit.unwrap_or_else(|| all[0].0);
-        let Some((_, pins, graphics)) = all.iter_mut().find(|(u, ..)| *u == unit) else {
+        let Some(k) = all.iter().position(|(u, ..)| *u == unit) else {
             return invalid(format!(
                 "the symbol has {count} unit(s), and no unit {unit}"
             ));
         };
+        let (_, pins, graphics) = &mut all[k];
         let to = new.side.unwrap_or(match new.kind {
             PinKind::Output | PinKind::TriState | PinKind::OpenDrain | PinKind::OpenEmitter => {
                 Edge::Right
@@ -520,12 +718,12 @@ fn change_pins(s: &mut SchSymbol, edit: &SymbolEdit) -> Result<(), Error> {
         let near = pins.iter().find(|p| side(p) == to && !p.hidden);
         let like = near.or_else(|| pins.iter().find(|p| !p.hidden)).cloned();
         let mut pin = Pin {
-            number: new.number.clone(),
             name: if new.name.trim().is_empty() {
-                new.number.clone()
+                number.clone()
             } else {
                 new.name.clone()
             },
+            number,
             position,
             direction: direction(to),
             length: place.map_or(GRID, |(_, l)| l),
@@ -544,23 +742,68 @@ fn change_pins(s: &mut SchSymbol, edit: &SymbolEdit) -> Result<(), Error> {
             })
         };
         decorate(&mut pin, Some(new.inverted), Some(new.clock));
-        grow(pins, graphics, &pin);
-        pins.push(pin);
+        grow(&mut all, fields, k, &pin);
+        all[k].1.push(pin);
+        origins[k].push(Origin::New(index));
     }
+    check_numbers(&all, &origins)?;
     if pins_of(s).all(|(_, pins)| pins.is_empty()) && !known.is_empty() {
         return invalid("the symbol would have no pins");
     }
-    // A pin all units share is in each of them, but one unit has a number once.
-    for (_, pins) in pins_of(s) {
-        let mut seen = BTreeSet::new();
-        for p in pins {
-            if p.number.trim().is_empty() {
-                return invalid(format!("pin {:?} has no number", p.name));
-            }
-            if !seen.insert(&p.number) && !doubled.contains(&p.number) {
-                return invalid(format!("pin number {} is used twice", p.number));
-            }
+    Ok(())
+}
+
+/// Changes one pin of a unit; the body stays.
+fn change_pin(
+    (_, pins, graphics): &mut Unit<'_>,
+    i: usize,
+    e: &PinEdit,
+    warnings: &mut Vec<String>,
+) -> Result<(), Error> {
+    if let Some(to) = e.side
+        && e.at.is_none()
+        && side(&pins[i]) != to
+    {
+        let Some((at, length)) = free_place(pins, graphics, to) else {
+            return invalid(format!(
+                "say `at` for pin {}: the symbol has no body",
+                e.number
+            ));
+        };
+        // As long as its new neighbours, or it would not end on the body.
+        pins[i].position = at;
+        pins[i].length = length;
+    }
+    let pin = &mut pins[i];
+    let by_number = pin.name == pin.number;
+    if let Some(n) = &e.new_number {
+        pin.number = new_number(&format!("pin {}", e.number), n)?;
+    }
+    match &e.name {
+        Some(n) if !n.trim().is_empty() => pin.name.clone_from(n),
+        // A pin without a name is named by its number.
+        None if !by_number => {}
+        _ => pin.name.clone_from(&pin.number),
+    }
+    match e.kind {
+        // KiCad joins a hidden power input to the global net of its name.
+        Some(PinKind::PowerInput) if pin.hidden => {
+            pin.electrical = PinElectrical::Passive;
+            warnings.push(format!(
+                "pin {} is hidden and became passive: as a power input it would join the global \
+                 net {} in KiCad",
+                e.number, pin.name
+            ));
         }
+        Some(kind) => pin.electrical = electrical(kind),
+        None => {}
+    }
+    decorate(pin, e.inverted, e.clock);
+    if let Some(to) = e.side {
+        pin.direction = direction(to);
+    }
+    if let Some([x, y]) = e.at {
+        pin.position = Point::new(mm(x), mm(y));
     }
     Ok(())
 }
@@ -593,14 +836,20 @@ pub fn describe(s: &SchSymbol) -> SymbolSpec {
         footprint: s.footprint.clone().unwrap_or_default(),
         ..SymbolSpec::default()
     };
-    for (key, value) in &s.properties {
-        if value.trim().is_empty() || value == "~" {
-            continue;
-        }
+    let told = |value: &&String| !value.trim().is_empty() && *value != "~";
+    // The copy that the writers take, else the field in another spelling.
+    let first = |names: &[&str]| {
+        let known = names.iter().filter_map(|n| s.properties.get(*n));
+        let all = s.properties.iter().filter(|(k, _)| same_field(k, names[0]));
+        let mut values = known.chain(all.map(|(_, v)| v)).filter(told);
+        values.next().cloned().unwrap_or_default()
+    };
+    spec.description = first(&DESCRIPTIONS);
+    spec.datasheet = first(&["Datasheet", "datasheet"]);
+    for (key, value) in s.properties.iter().filter(|(_, v)| told(v)) {
         match key.to_ascii_lowercase().as_str() {
-            "reference" | "value" | "footprint" | "comment" | "designator" => {}
-            "description" | "componentdescription" => spec.description.clone_from(value),
-            "datasheet" => spec.datasheet.clone_from(value),
+            "reference" | "value" | "footprint" | "comment" | "designator" | "datasheet" => {}
+            _ if same_field(key, "Description") => {}
             "ki_keywords" => {
                 spec.keywords = value.split_whitespace().map(str::to_owned).collect();
             }
@@ -615,6 +864,9 @@ pub fn describe(s: &SchSymbol) -> SymbolSpec {
         let mut layout = Layout::default();
         // Pins of one name in one place are one pin with several numbers.
         let mut drawn: Vec<(Point, Edge, PinSpec)> = Vec::new();
+        // The shown one comes first, whatever the order of the file: it has the pin's type.
+        let mut pins: Vec<&Pin> = pins.iter().collect();
+        pins.sort_by_key(|p| p.hidden || !p.show_number);
         for p in pins {
             if !known.insert(p.number.as_str()) {
                 continue;
@@ -695,11 +947,23 @@ pub fn changes(before: &SchSymbol, after: &SchSymbol) -> Vec<String> {
         .keys()
         .chain(after.properties.keys())
         .collect();
+    // Readers add copies of some fields under a common name; one line says it for all.
+    let mut told: Vec<(&str, String, String)> = Vec::new();
     for key in keys {
         let of = |s: &SchSymbol| s.properties.get(key).cloned().unwrap_or_default();
-        if !matches!(key.as_str(), "Reference" | "Value" | "Footprint") {
-            text(key, &of(before), &of(after));
+        let (a, b) = (of(before), of(after));
+        let again =
+            |(k, was, is): &(&str, String, String)| same_field(k, key) && *was == a && *is == b;
+        if a == b || is_own(before, key) || told.iter().any(again) {
+            continue;
         }
+        let label = if same_field(key, "Description") {
+            "Description"
+        } else {
+            key
+        };
+        text(label, &a, &b);
+        told.push((key, a, b));
     }
     let list =
         |s: &SchSymbol| -> Vec<Pin> { pins_of(s).flat_map(|(_, pins)| pins.clone()).collect() };

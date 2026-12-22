@@ -55,8 +55,7 @@ fn both_libraries_keep_pin_types_and_inversion() {
     );
     let altium = altium_tools::read_any("a.SchLib", &written.bytes).unwrap();
 
-    // Altium marks each character of an overbar.
-    for (tool, design, name) in [("kicad", kicad, "~{A}/B"), ("altium", altium, "A\\/B")] {
+    for (tool, design) in [("kicad", kicad), ("altium", altium)] {
         let read = &design.symbols[0].pins;
         assert_eq!(read.len(), spec.pins.len(), "{tool}");
         for (i, p) in spec.pins.iter().enumerate() {
@@ -81,7 +80,7 @@ fn both_libraries_keep_pin_types_and_inversion() {
                 ),
             }
             assert_eq!(pin.decoration, marks(p.inverted, p.clock), "{tool}: {p:?}");
-            assert_eq!(pin.name, name, "{tool}");
+            assert_eq!(pin.name, p.name, "{tool}");
         }
     }
 }

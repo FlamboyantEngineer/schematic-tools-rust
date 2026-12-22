@@ -71,7 +71,8 @@ pub struct SymbolSpec {
 #[serde(deny_unknown_fields)]
 pub struct PinSpec {
     /// Package pin numbers. More than one number means pins joined inside the package, or that
-    /// must be tied together: they are stacked and the first number is shown.
+    /// must be tied together: they are stacked and the first number is shown. The hidden ones of
+    /// an output or a supply are passive, so that only the shown pin counts.
     pub numbers: Vec<String>,
     /// The name, with `~{…}` around text that has an overbar. Without one, as on most connectors,
     /// the pin is named by its first number (see [`PinSpec::label`]).
@@ -142,7 +143,8 @@ pub enum Edge {
 /// The pins of one unit by side: left and right from the top, top and bottom from the left.
 ///
 /// An entry is a pin's name or one of its numbers, or `-` for a gap of one pin. A name that
-/// several pins have places all of them.
+/// several pins have places all of them. What is the number of one pin and the name of another
+/// means the number.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Layout {
@@ -184,6 +186,8 @@ impl SymbolSpec {
     /// # Errors
     /// When the text is not a valid spec.
     pub fn from_json(text: &str) -> Result<Self, Error> {
+        // Some editors begin a file with a byte-order mark; the TOML reader skips it itself.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         serde_json::from_str(text).map_err(|e| Error::Parse(e.to_string()))
     }
 
@@ -233,9 +237,9 @@ impl<'a> Sides<'a> {
 /// Draws the symbol.
 ///
 /// # Errors
-/// When the spec has no name or pins, a pin has no number, two pins have the same number, or
-/// the layout names a pin that does not exist or places one twice; and when the simulation model
-/// does not go with the pins (see [`Simulation::resolve`]).
+/// When the spec has no name or pins, a pin has no number or one with a blank in it, two pins
+/// have the same number, or the layout names a pin that does not exist or places one twice; and
+/// when the simulation model does not go with the pins (see [`Simulation::resolve`]).
 pub fn build(spec: &SymbolSpec) -> Result<Symbol, Error> {
     let invalid = |s: String| Err(Error::Invalid(s));
     if spec.name.trim().is_empty() {
@@ -244,12 +248,21 @@ pub fn build(spec: &SymbolSpec) -> Result<Symbol, Error> {
     if spec.pins.is_empty() {
         return invalid("the symbol has no pins".into());
     }
+    // Numbers copied from a table can have blanks around them, which mean nothing.
+    let mut trimmed = spec.clone();
+    for n in trimmed.pins.iter_mut().flat_map(|p| &mut p.numbers) {
+        *n = n.trim().to_owned();
+    }
+    let spec = &trimmed;
     let mut numbers = BTreeSet::new();
     for p in &spec.pins {
-        if p.numbers.is_empty() || p.numbers.iter().any(|n| n.trim().is_empty()) {
+        if p.numbers.is_empty() || p.numbers.iter().any(String::is_empty) {
             return invalid(format!("pin {:?} has no number", p.name));
         }
         for n in &p.numbers {
+            if n.contains(char::is_whitespace) {
+                return invalid(format!("pin number {n:?} has a blank in it"));
+            }
             if !numbers.insert(n.as_str()) {
                 return invalid(format!("pin number {n} is used twice"));
             }
@@ -333,7 +346,8 @@ pub fn build(spec: &SymbolSpec) -> Result<Symbol, Error> {
     property("Description", &spec.description);
     property("ki_keywords", &spec.keywords.join(" "));
     for (key, value) in &spec.fields {
-        if matches!(key.as_str(), "Reference" | "Value" | "Footprint") {
+        let own = ["Reference", "Value", "Footprint"];
+        if own.iter().any(|o| o.eq_ignore_ascii_case(key.trim())) {
             warnings.push(format!("field {key} is set by the symbol itself"));
         } else {
             property(key, value);
@@ -489,6 +503,9 @@ fn by_function(spec: &SymbolSpec) -> Result<Vec<Sides<'_>>, Error> {
 fn placed<'a>(spec: &'a SymbolSpec, warnings: &mut Vec<String>) -> Result<Vec<Sides<'a>>, Error> {
     let mut used = vec![false; spec.pins.len()];
     let mut units = Vec::new();
+    // Entries that are the number of one pin and the name of another, with that other pin.
+    let mut unclear: Vec<(&str, usize)> = Vec::new();
+    let labels: Vec<String> = spec.pins.iter().map(|p| plain(p.label())).collect();
     for layout in &spec.units {
         let mut sides = Sides::default();
         for (edge, entries) in [
@@ -506,7 +523,22 @@ fn placed<'a>(spec: &'a SymbolSpec, warnings: &mut Vec<String>) -> Result<Vec<Si
                 // A number wins over a name: names such as `1` exist on connectors, where the
                 // two agree.
                 let by_number = |p: &PinSpec| p.numbers.iter().any(|n| n == entry);
-                let any_number = spec.pins.iter().any(by_number);
+                let taken = spec.pins.iter().find(|p| by_number(p));
+                let any_number = taken.is_some();
+                let mut hint = String::new();
+                let name = plain(entry);
+                let called = |(p, label): (&PinSpec, &String)| !by_number(p) && *label == name;
+                if let Some(taken) = taken
+                    && let Some(i) = spec.pins.iter().zip(&labels).position(called)
+                {
+                    let other = &spec.pins[i];
+                    unclear.push((entry, i));
+                    hint = format!(
+                        ": {entry} is the number of pin {}, so write {} for the pin called {entry}",
+                        taken.label(),
+                        other.numbers[0]
+                    );
+                }
                 let mut found = false;
                 for (p, used) in spec.pins.iter().zip(&mut used) {
                     if !(by_number(p) || !any_number && plain(p.label()) == plain(entry)) {
@@ -514,7 +546,7 @@ fn placed<'a>(spec: &'a SymbolSpec, warnings: &mut Vec<String>) -> Result<Vec<Si
                     }
                     if *used {
                         return Err(Error::Invalid(format!(
-                            "the layout places pin {entry} twice"
+                            "the layout places pin {entry} twice{hint}"
                         )));
                     }
                     *used = true;
@@ -529,6 +561,14 @@ fn placed<'a>(spec: &'a SymbolSpec, warnings: &mut Vec<String>) -> Result<Vec<Si
             }
         }
         units.push(sides);
+    }
+    // When the other pin has its own entry, the layout means the numbers.
+    for (entry, i) in unclear.into_iter().filter(|(_, i)| !used[*i]) {
+        let other = &spec.pins[i];
+        warnings.push(format!(
+            "the layout's {entry} was taken as a pin number; for the pin called {entry} write {}",
+            other.numbers[0]
+        ));
     }
     let mut first = true;
     for (p, _) in spec.pins.iter().zip(&used).filter(|(_, used)| !**used) {
@@ -698,15 +738,19 @@ fn stack(out: &mut Vec<Pin>, p: &PinSpec, position: Point, direction: f64, lengt
     };
     for (i, number) in p.numbers.iter().enumerate() {
         // Two outputs on one net are an error to a rule check; the ones underneath are the
-        // same output.
-        let drives = matches!(p.kind, PinKind::Output | PinKind::PowerOutput);
+        // same output. And KiCad joins a hidden power input to the global net of its name,
+        // whatever the shown one is wired to.
+        let alone = matches!(
+            p.kind,
+            PinKind::Output | PinKind::PowerOutput | PinKind::PowerInput
+        );
         out.push(Pin {
             number: number.trim().to_owned(),
             name: p.label().to_owned(),
             position,
             direction,
             length,
-            electrical: if i > 0 && drives {
+            electrical: if i > 0 && alone {
                 PinElectrical::Passive
             } else {
                 electrical

@@ -6,7 +6,7 @@ use ecad_model::schematic::{SimModel, SimNode};
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
-use crate::spice::{Library, ModelKind, Severity};
+use crate::spice::{Dialect, Library, ModelKind, Severity};
 use crate::symbol::SymbolSpec;
 
 /// The simulation model a symbol gets.
@@ -25,8 +25,8 @@ pub struct Simulation {
     /// The SPICE text of the model.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub text: String,
-    /// The pin of each model node, by number or name. An empty pin leaves the node open. Nodes
-    /// named like a pin need no entry.
+    /// The pin of each model node, by number or name; what is both means the number. An empty pin
+    /// leaves the node open. Nodes named like a pin need no entry.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub pins: BTreeMap<String, String>,
     /// Parameters for this part, by name. Those of a `.model` are written into it.
@@ -74,8 +74,8 @@ impl Simulation {
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case(&node.name));
             let pin = match given {
-                Some((_, pin)) if pin.is_empty() => None,
-                Some((_, pin)) => Some(find_pin(spec, pin)?),
+                Some((_, pin)) if pin.trim().is_empty() => None,
+                Some((_, pin)) => Some(find_pin(spec, pin.trim(), &mut warnings)?),
                 None => {
                     let pin = same_name(spec, &node.name);
                     if pin.is_none() {
@@ -178,6 +178,17 @@ impl Simulation {
         if let Some(r) = whole.encryption_error() {
             return Err(Error::Invalid(format!("simulation: {}", r.message)));
         }
+        let same = whole
+            .models()
+            .iter()
+            .filter(|m| m.parent.is_none() && m.name.eq_ignore_ascii_case(&self.model));
+        if whole.dialect() == Dialect::Hspice && same.count() > 1 {
+            return Err(Error::Invalid(format!(
+                "simulation: several `.lib` sections define {}; give only the text of the one \
+                 you need",
+                self.model
+            )));
+        }
         // Only what the model needs goes along; mistakes elsewhere in the file do not matter.
         let mut library = Library::parse(&whole.extract(&self.model)?)?;
         // Not every simulator takes a `.model`'s parameters from the part, so they go into it.
@@ -196,6 +207,15 @@ impl Simulation {
                 Severity::Error => errors.push(format!("line {}: {}", r.line, r.message)),
                 Severity::Warning => warnings.push(format!("simulation: {}", r.message)),
             }
+        }
+        let micro = |l: &str| !l.trim_start().starts_with('*') && l.contains(['µ', 'μ']);
+        if let Some(line) = library.text().lines().find(|l| micro(l))
+            && !warnings.iter().any(|w| w.contains('µ'))
+        {
+            warnings.push(format!(
+                "simulation: not every simulator reads µ as micro; write u in: {}",
+                line.trim()
+            ));
         }
         if !errors.is_empty() {
             return Err(Error::Invalid(format!(
@@ -252,15 +272,27 @@ impl Simulation {
     }
 }
 
-/// The number of the pin given by number or name.
-fn find_pin(spec: &SymbolSpec, pin: &str) -> Result<String, Error> {
-    let by_number = spec
-        .pins
-        .iter()
-        .flat_map(|p| &p.numbers)
-        .find(|n| *n == pin);
-    by_number
-        .cloned()
+/// The number of the pin given by number or name. On a grid array, one pin's name can be
+/// another's number: that is said in `warnings`.
+fn find_pin(spec: &SymbolSpec, pin: &str, warnings: &mut Vec<String>) -> Result<String, Error> {
+    let numbered = spec.pins.iter().find_map(|p| {
+        let number = p.numbers.iter().find(|n| n.trim() == pin)?;
+        Some((p, number.clone()))
+    });
+    if let Some((taken, _)) = &numbered
+        && let Some(other) = spec
+            .pins
+            .iter()
+            .find(|p| !std::ptr::eq(*p, *taken) && plain(p.label()) == plain(pin))
+    {
+        warnings.push(format!(
+            "simulation: {pin} was taken as the number of pin {}; for the pin called {pin} write {}",
+            taken.label(),
+            other.numbers.first().map_or("", |n| n.trim())
+        ));
+    }
+    numbered
+        .map(|(_, number)| number)
         .or_else(|| same_name(spec, pin))
         .ok_or_else(|| {
             Error::Invalid(format!(

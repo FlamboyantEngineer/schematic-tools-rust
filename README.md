@@ -43,6 +43,8 @@ params = { GAIN = "100k" }
 
 Nodes named like a pin need no entry. A resistor, capacitor or inductor needs no model:
 `element = "R"` with `params = { value = "4k7" }`. Only the chosen model and what it uses go along.
+The model file is named after the model. `schtool` never writes over the file it read the model
+from, and over another file with other content only with `--replace`.
 
 | | KiCad | Altium |
 | --- | --- | --- |
@@ -59,8 +61,8 @@ from a project with spaces in its path. The netlist preserved the transistor pin
 subcircuit nodes, an open node, gain parameters and R, L and C values. For the example amplifier,
 enable PSpice compatibility in ngspice 47 so that `LIMIT` clips the output as intended.
 
-`schtool models` stops on an encryption marker and reports the file and line, including when
-`--extract` is requested.
+`schtool models` lists and extracts nothing of a file with an encryption marker: it reports the
+file and line, and fails.
 
 SPICE, PSpice, LTspice and HSPICE files are read. Encrypted models are refused, since only the
 simulator they were made for can run them. IBIS files are read to check a pin table; they describe
