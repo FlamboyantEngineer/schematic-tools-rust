@@ -412,6 +412,13 @@ fn set_fields(s: &mut SchSymbol, edit: &SymbolEdit) {
 }
 
 fn change_pins(s: &mut SchSymbol, edit: &SymbolEdit) -> Result<(), Error> {
+    let places = edit.pins.iter().map(|p| (&p.number, p.at));
+    for (n, at) in places.chain(edit.add_pins.iter().map(|p| (&p.number, p.at))) {
+        // A place farther out than any sheet is a mistake, and could overflow.
+        if at.is_some_and(|at| at.iter().any(|v| !v.is_finite() || v.abs() > 1000.0)) {
+            return invalid(format!("pin {n}: a place is at most 1000 mm out"));
+        }
+    }
     let known: BTreeSet<String> = pins_of(s)
         .flat_map(|(_, pins)| pins.iter().map(|p| p.number.clone()))
         .collect();
@@ -893,6 +900,7 @@ mod tests {
             ),
             (r#"{"remove_pins":["1","2","3","4","5"]}"#, "no pins"),
             (r#"{"value":"REG1"}"#, "changes nothing"),
+            (r#"{"pins":[{"number":"1","at":[1e300,0]}]}"#, "at most"),
         ] {
             let e = apply(&s, &edit(json)).unwrap_err().to_string();
             assert!(e.contains(why), "{json}: {e}");
