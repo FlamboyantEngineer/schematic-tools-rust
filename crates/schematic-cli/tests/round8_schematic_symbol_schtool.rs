@@ -131,6 +131,73 @@ fn nothing_is_written_when_one_library_fails() {
 }
 
 #[test]
+fn a_damaged_library_stays_as_it_is() {
+    let d = Dir::new("damaged");
+    d.write("a.toml", format!("name = \"A\"\n{PINS}"));
+    d.write("b.toml", format!("name = \"B\"\n{PINS}"));
+    assert_eq!(d.run("symbol a.toml --altium P.SchLib").0, 0);
+    let whole = std::fs::read(d.0.join("P.SchLib")).unwrap();
+    let cut = &whole[..whole.len() - 512];
+    d.write("P.SchLib", cut);
+    let (code, _, err) = d.run("symbol b.toml --kicad P.kicad_sym --altium P.SchLib --replace");
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("P.SchLib: the file is not a readable"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(d.0.join("P.SchLib")).unwrap(), cut);
+    assert!(!d.has("P.kicad_sym"));
+}
+
+#[test]
+fn what_a_library_does_not_hold_is_said() {
+    let d = Dir::new("lost");
+    let write = |fields: &str| {
+        let head = "name = \"A\"\ndescription = \"one\"\n";
+        d.write("a.toml", format!("{head}{fields}\n{PINS}"));
+    };
+    write("fields = { MPN = \"M1\" }");
+    let (code, _, err) = d.run("symbol a.toml --kicad P.kicad_sym --altium P.SchLib");
+    assert_eq!((code, &*err), (0, ""));
+    // Neither a field that KiCad takes for its own, nor one that only the old symbol has.
+    write("fields = { description = \"two\" }");
+    let (code, _, err) = d.run("symbol a.toml --kicad P.kicad_sym --replace");
+    assert_eq!(code, 0, "{err}");
+    let lines: Vec<&str> = err.lines().filter(|l| l.contains("KiCad: ")).collect();
+    assert_eq!(lines.len(), 2, "{err}");
+    for field in ["\"description\"", "\"MPN\""] {
+        assert!(lines.iter().any(|l| l.contains(field)), "{field}: {err}");
+    }
+    assert!(!d.read("P.kicad_sym").contains("two"));
+}
+
+#[test]
+fn a_pin_past_the_reach_of_altium_is_said() {
+    let d = Dir::new("far");
+    // 8000 rows of 2.54 mm: the pins end 10.16 m above and below the origin.
+    let gaps = "\"-\", ".repeat(7999);
+    let units = format!("units = [{{ left = [\"1\", {gaps}\"2\"] }}]");
+    d.write("a.toml", format!("name = \"A\"\n{PINS}{units}\n"));
+    let (code, _, err) = d.run("symbol a.toml --kicad P.kicad_sym --altium P.SchLib");
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("2 pin(s) moved to 8.3 m from the origin"),
+        "{err}"
+    );
+    assert!(!err.contains("KiCad: "), "{err}");
+    // The KiCad file has the places as they are; its reader stops at 2.1 m.
+    let text = d.read("P.kicad_sym");
+    for place in ["(at -7.62 10160 0)", "(at -7.62 -10160 0)"] {
+        assert!(text.contains(place), "{place}");
+    }
+    let bytes = std::fs::read(d.0.join("P.SchLib")).unwrap();
+    let altium = altium_tools::read_schlib("", &bytes).unwrap();
+    let pins = altium.symbols[0].pins.iter();
+    let places: Vec<i64> = pins.map(|p| p.position.y).collect();
+    assert_eq!(places, [32_767 * 254_000, -32_768 * 254_000]);
+}
+
+#[test]
 fn a_code_page_and_utf_16_are_read() {
     let d = Dir::new("text");
     d.write("m.lib", b".subckt M A K\nC1 A K 10\xb5\n.ends\n");
@@ -183,6 +250,13 @@ fn arguments_and_failures_give_an_exit_code() {
     let (code, out, err) = d.run("models enc.lib --extract E");
     assert_eq!((code, &*out), (1, ""));
     assert!(err.contains("encrypted"), "{err}");
+    // It keeps no other file from being listed.
+    let (code, out, err) = d.run("models enc.lib a.lib");
+    assert!(code == 1 && err.contains("enc.lib: line 2: "), "{err}");
+    assert!(
+        out.starts_with("a.lib: ") && !out.contains("SUBCKT"),
+        "{out}"
+    );
 
     let json = "{\"name\":\"D2\",\"pins\":[{\"numbers\":[\"1\"],\"kind\":\"input\"}]}";
     d.write("up.JSON", json);

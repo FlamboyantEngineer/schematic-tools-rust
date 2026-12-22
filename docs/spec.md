@@ -95,7 +95,11 @@ keep the encoding, so bytes that no edit touches stay.
 - An encrypted file is refused: `schtool models` reports the file and the line of the encryption
   marker, neither lists nor extracts a model of that file, and exits with 1. Other files of the
   same run are still listed.
-- `schtool symbol` writes nothing unless every symbol can be added to every library named.
+- `schtool symbol` writes nothing unless every symbol can be added to every library named. A
+  damaged Altium library is not changed.
+- What a library cannot hold as given is reported, and the rest is added: such as a field that
+  KiCad takes for one of its own (`datasheet` beside `Datasheet`), fields that only a replaced
+  symbol had, and pins more than 8.3 m from the origin in Altium.
 - The model goes into a file beside the library, named after the model. A file that a spec of the
   run reads is never written over: the model then goes to `<symbol>.<model>` beside it. Any other
   file with other content is replaced only with `--replace`, and two symbols of one run that need

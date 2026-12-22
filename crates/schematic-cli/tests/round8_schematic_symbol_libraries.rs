@@ -283,3 +283,75 @@ fn a_pin_without_a_number_does_not_block_other_edits() {
     };
     assert_eq!(file.saved(&e).value, "V");
 }
+
+/// The KiCad writer refuses a change that the saved file would not hold: none of these is one.
+#[test]
+fn every_kind_of_change_to_a_pin_is_saved() {
+    let change = |number: &str| PinEdit {
+        number: number.into(),
+        ..PinEdit::default()
+    };
+    let pins = [
+        PinEdit {
+            new_number: Some("9".into()),
+            ..change("1")
+        },
+        PinEdit {
+            name: Some("~{CS}/D".into()),
+            ..change("1")
+        },
+        PinEdit {
+            kind: Some(PinKind::OpenEmitter),
+            ..change("1")
+        },
+        PinEdit {
+            inverted: Some(true),
+            clock: Some(true),
+            ..change("1")
+        },
+        PinEdit {
+            side: Some(Edge::Top),
+            ..change("1")
+        },
+        PinEdit {
+            at: Some([25.4, -1000.0]),
+            ..change("1")
+        },
+    ];
+    let mut edits: Vec<SymbolEdit> = pins
+        .into_iter()
+        .map(|p| SymbolEdit {
+            pins: vec![p],
+            ..SymbolEdit::default()
+        })
+        .collect();
+    edits.push(SymbolEdit {
+        remove_pins: vec!["1".into()],
+        add_pins: vec![NewPin {
+            number: "1".into(),
+            kind: PinKind::Output,
+            ..NewPin::default()
+        }],
+        ..SymbolEdit::default()
+    });
+    let seen = |s: &SchSymbol| {
+        let mut pins: Vec<String> = s
+            .pins
+            .iter()
+            .map(|p| {
+                let place = (p.position, p.direction, p.length);
+                let looks = (p.electrical, p.decoration);
+                format!("{} {} {looks:?} {place:?}", p.number, p.name)
+            })
+            .collect();
+        pins.sort();
+        pins
+    };
+    let [kicad, _] = File::both(&part());
+    let before = kicad.read();
+    for edit in edits {
+        let (after, _) = apply(&before, &edit).unwrap();
+        assert_ne!(seen(&after), seen(&before), "{edit:?}");
+        assert_eq!(seen(&kicad.with(&before, &after).read()), seen(&after));
+    }
+}
