@@ -141,10 +141,12 @@ fn a_code_page_and_utf_16_are_read() {
     assert!(code == 0 && err.contains("write u"), "{err}");
     assert!(d.read("M.ckt").contains("10µ"));
 
-    let wide = "\u{feff}.model D1 D(IS=1f)\n".encode_utf16();
-    d.write("u.lib", wide.flat_map(u16::to_le_bytes).collect::<Vec<_>>());
-    let (code, out, _) = d.run("models u.lib");
-    assert!(code == 0 && out.contains("D1 (D)"), "{out}");
+    for text in ["\u{feff}.model D1 D(IS=1f)\n", ".model D1 D(IS=1f)\n"] {
+        let wide = text.encode_utf16().flat_map(u16::to_le_bytes);
+        d.write("u.lib", wide.collect::<Vec<_>>());
+        let (code, out, err) = d.run("models u.lib");
+        assert!(code == 0 && out.contains("D1 (D)"), "{out}{err}");
+    }
 }
 
 #[test]

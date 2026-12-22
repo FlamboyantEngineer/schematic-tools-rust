@@ -91,7 +91,7 @@ keep the encoding, so bytes that no edit touches stay.
 
 ## Command line
 
-- Model files are read as UTF-8, UTF-16 with a byte-order mark, or else Windows-1252.
+- Model files are read in any encoding named under "SPICE files".
 - An encrypted file is refused: `schtool models` reports the file and the line of the encryption
   marker, neither lists nor extracts a model of that file, and exits with 1. Other files of the
   same run are still listed.

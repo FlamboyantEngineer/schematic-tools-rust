@@ -97,6 +97,8 @@ fn model_files_decode_whatever_tool_wrote_them() {
     }
     assert_eq!(decode_text(b"\xff\xfea\0b"), "a\u{fffd}");
     assert_eq!(decode_text(b""), "");
+    // Without a mark too, as the library reads it.
+    assert_eq!(decode_text(b".\0m\0"), ".m");
 }
 
 #[test]
