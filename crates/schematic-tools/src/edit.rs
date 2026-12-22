@@ -258,24 +258,39 @@ fn free_place(pins: &[Pin], graphics: &mut [SchGraphic], to: Edge) -> Option<(Po
     Some((at, length))
 }
 
-/// Makes the body long enough for a pin's row or column.
-fn grow(graphics: &mut [SchGraphic], pin: &Pin) {
+/// Makes the body long enough for a pin's row or column. The pins on an edge that moves go with
+/// it, or they would end inside the body.
+fn grow(pins: &mut [Pin], graphics: &mut [SchGraphic], pin: &Pin) {
     let Some((a, b)) = body(graphics) else {
         return;
     };
     let room = GRID / 2;
+    // By how much the lower and the higher edge move.
     let stretch = |a: &mut Coord, b: &mut Coord, at: Coord| {
         let (low, high) = if a < b { (a, b) } else { (b, a) };
+        let was = (*low, *high);
         if at - room < *low {
             *low = at - GRID;
         }
         if at + room > *high {
             *high = at + GRID;
         }
+        (*low - was.0, *high - was.1)
     };
-    match side(pin) {
-        Edge::Left | Edge::Right => stretch(&mut a.y, &mut b.y, pin.position.y),
-        Edge::Top | Edge::Bottom => stretch(&mut a.x, &mut b.x, pin.position.x),
+    let upright = matches!(side(pin), Edge::Left | Edge::Right);
+    let (low, high) = if upright {
+        stretch(&mut a.y, &mut b.y, pin.position.y)
+    } else {
+        stretch(&mut a.x, &mut b.x, pin.position.x)
+    };
+    for p in pins {
+        match (upright, side(p)) {
+            (true, Edge::Bottom) => p.position.y += low,
+            (true, Edge::Top) => p.position.y += high,
+            (false, Edge::Left) => p.position.x += low,
+            (false, Edge::Right) => p.position.x += high,
+            _ => {}
+        }
     }
 }
 
@@ -322,6 +337,27 @@ pub fn apply(before: &SchSymbol, edit: &SymbolEdit) -> Result<(SchSymbol, Vec<St
     }
     if s == *before {
         return invalid("the edit changes nothing");
+    }
+    let asked = |n: &String| {
+        let placed = |p: &&PinEdit| p.side.is_some() || p.at.is_some();
+        edit.pins.iter().filter(placed).any(|p| p.number == *n)
+    };
+    let mut moved: Vec<String> = Vec::new();
+    for ((_, old), (_, new)) in pins_of(before).zip(pins_of(&s)) {
+        for p in old.iter().filter(|p| !asked(&p.number)) {
+            let stays = |q: &Pin| q.position == p.position;
+            if new.iter().any(|q| q.name == p.name && side(q) == side(p)) && !new.iter().any(stays)
+            {
+                moved.push(p.number.clone());
+            }
+        }
+    }
+    if !moved.is_empty() {
+        warnings.push(format!(
+            "the body grew and pin {} moved with its edge; wires to it on placed symbols need \
+             reconnecting after an update",
+            moved.join(", ")
+        ));
     }
     // Two pins in one place are only meant for pins that are tied together.
     for (_, pins) in pins_of(&s) {
@@ -444,7 +480,7 @@ fn change_pins(s: &mut SchSymbol, edit: &SymbolEdit) -> Result<(), Error> {
             }
             if e.side.is_some() || e.at.is_some() {
                 let pin = pin.clone();
-                grow(graphics, &pin);
+                grow(pins, graphics, &pin);
             }
         }
     }
@@ -501,7 +537,7 @@ fn change_pins(s: &mut SchSymbol, edit: &SymbolEdit) -> Result<(), Error> {
             })
         };
         decorate(&mut pin, Some(new.inverted), Some(new.clock));
-        grow(graphics, &pin);
+        grow(pins, graphics, &pin);
         pins.push(pin);
     }
     if pins_of(s).all(|(_, pins)| pins.is_empty()) && !known.is_empty() {
@@ -668,7 +704,8 @@ pub fn changes(before: &SchSymbol, after: &SchSymbol) -> Vec<String> {
         if p.name.is_empty() || p.name == p.number {
             format!("Pin {}", p.number)
         } else {
-            format!("Pin {} ({})", p.number, p.name)
+            let name = p.name.replace("~{", "").replace('}', "");
+            format!("Pin {} ({name})", p.number)
         }
     };
     for b in &old {
@@ -815,11 +852,15 @@ mod tests {
             add_pins: many,
             ..SymbolEdit::default()
         };
-        let (mut s, _) = apply(&before, &more).unwrap();
+        let (mut s, warnings) = apply(&before, &more).unwrap();
         let low = s.pins.iter().filter(|p| side(p) == Edge::Left);
         let low = low.map(|p| p.position.y).min().unwrap();
         let (a, b) = body(&mut s.graphics).unwrap();
         assert_eq!(a.y.min(b.y), low - GRID);
+        // The pin below still ends on the body.
+        let ground = s.pins.iter().find(|p| p.number == "2").unwrap();
+        assert_eq!(ground.position.y + ground.length, low - GRID);
+        assert!(warnings[0].contains("pin 2 moved"), "{warnings:?}");
         assert!(changes(&before, &s).contains(&"Body resized".to_owned()));
     }
 
