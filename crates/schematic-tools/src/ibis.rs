@@ -62,7 +62,8 @@ impl Ibis {
         let mut out = Self::default();
         let mut section = String::new();
         let mut comment = '|';
-        for raw in text.lines() {
+        // Lines end at `\n`, `\r\n` or a lone `\r`; the empty ones between do not matter.
+        for raw in text.trim_start_matches('\u{feff}').split(['\n', '\r']) {
             let line = raw.split(comment).next().unwrap_or_default().trim();
             if let Some((keyword, rest)) = line.strip_prefix('[').and_then(|l| l.split_once(']')) {
                 section = keyword.to_lowercase().replace('_', " ");
@@ -153,5 +154,21 @@ Polarity Inverting
         assert_eq!(i.models[0].voltage, ["3.3V", "3.0V", "3.6V"]);
         assert!(i.models[0].inverting);
         assert!(Ibis::parse("hello").is_err());
+    }
+
+    #[test]
+    fn reads_with_a_byte_order_mark_and_any_line_end() {
+        for end in ["\n", "\r\n", "\r"] {
+            let lines = [
+                "\u{feff}[IBIS Ver] 4.2",
+                "[Component] A",
+                "[Pin] signal_name model_name",
+                "1 VCC POWER",
+                "",
+            ];
+            let i = Ibis::parse(&lines.join(end)).unwrap();
+            assert_eq!(i.version, "4.2");
+            assert_eq!(i.components[0].pins[0].name, "VCC");
+        }
     }
 }
