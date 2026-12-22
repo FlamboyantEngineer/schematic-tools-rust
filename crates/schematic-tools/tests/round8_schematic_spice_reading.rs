@@ -238,7 +238,8 @@ fn a_line_that_starts_with_an_equals_sign_does_not_panic() {
         l.check();
         l.extract("E").unwrap();
         l.clone().rename("E", "NEW").unwrap();
-        let _ = l.clone().set_param("E", "a", "1");
+        let mut changed = l;
+        let _ = changed.set_param("E", "a", "1");
     }
 }
 
