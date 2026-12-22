@@ -3,6 +3,7 @@
 //! [`symbol`] draws a part's symbol from its pin list. The KiCad and Altium library writers
 //! are in `kicad-tools` and `altium-tools`; this crate never reads or writes files.
 
+pub mod edit;
 pub mod ibis;
 pub mod simulation;
 pub mod spice;

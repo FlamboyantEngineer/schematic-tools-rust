@@ -22,6 +22,10 @@ where the datasheet's own symbol has them. Active-low pins get an overbar (`~{NA
 (`inverted`). The result warns about types or inversions that do not go with a pin's name.
 A pin without a name, as on most connectors, is named by its number: 1, 2, 3.
 
+`edit::apply` changes a symbol that a library reader gave: its name, fields, pins and simulation
+model. A new pin goes to the next free place on its side and the body grows with it.
+`edit::describe` turns a symbol of a library back into a spec.
+
 ## Simulation models
 
 ```toml
