@@ -71,7 +71,8 @@ pub struct SymbolSpec {
 #[serde(deny_unknown_fields)]
 pub struct PinSpec {
     /// Package pin numbers. More than one number means pins joined inside the package, or that
-    /// must be tied together: they are stacked and the first number is shown.
+    /// must be tied together: they are stacked and the first number is shown. The hidden ones of
+    /// an output or a supply are passive, so that only the shown pin counts.
     pub numbers: Vec<String>,
     /// The name, with `~{…}` around text that has an overbar. Without one, as on most connectors,
     /// the pin is named by its first number (see [`PinSpec::label`]).
@@ -698,15 +699,19 @@ fn stack(out: &mut Vec<Pin>, p: &PinSpec, position: Point, direction: f64, lengt
     };
     for (i, number) in p.numbers.iter().enumerate() {
         // Two outputs on one net are an error to a rule check; the ones underneath are the
-        // same output.
-        let drives = matches!(p.kind, PinKind::Output | PinKind::PowerOutput);
+        // same output. And KiCad joins a hidden power input to the global net of its name,
+        // whatever the shown one is wired to.
+        let alone = matches!(
+            p.kind,
+            PinKind::Output | PinKind::PowerOutput | PinKind::PowerInput
+        );
         out.push(Pin {
             number: number.trim().to_owned(),
             name: p.label().to_owned(),
             position,
             direction,
             length,
-            electrical: if i > 0 && drives {
+            electrical: if i > 0 && alone {
                 PinElectrical::Passive
             } else {
                 electrical

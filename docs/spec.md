@@ -26,6 +26,8 @@ A pin has `numbers` (several are drawn stacked as one pin), `name`, `kind`, and 
 - Pins sit on the 2.54 mm grid that KiCad and Altium share.
 - `~{…}` in a name is an overbar.
 - A pin without a name is named by its first number.
+- Of a stack only the first pin is shown. The hidden ones of an output or a supply are passive:
+  KiCad would join a hidden power input to the global net of its name.
 
 ## Edits
 
