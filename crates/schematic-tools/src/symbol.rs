@@ -671,9 +671,9 @@ fn draw(sides: &Sides, length: Coord, designator: &str, value: &str) -> Body {
     }
 }
 
-/// Adds the pins of `p` at one place: the first shown, the others hidden under it.
-fn stack(out: &mut Vec<Pin>, p: &PinSpec, position: Point, direction: f64, length: Coord) {
-    let electrical = match p.kind {
+/// The electrical type of the readers and writers.
+pub(crate) fn electrical(kind: PinKind) -> PinElectrical {
+    match kind {
         PinKind::Input => PinElectrical::Input,
         PinKind::Output => PinElectrical::Output,
         PinKind::Bidirectional => PinElectrical::Bidirectional,
@@ -684,7 +684,12 @@ fn stack(out: &mut Vec<Pin>, p: &PinSpec, position: Point, direction: f64, lengt
         PinKind::PowerOutput => PinElectrical::PowerOut,
         PinKind::Passive => PinElectrical::Passive,
         PinKind::NoConnect => PinElectrical::NoConnect,
-    };
+    }
+}
+
+/// Adds the pins of `p` at one place: the first shown, the others hidden under it.
+fn stack(out: &mut Vec<Pin>, p: &PinSpec, position: Point, direction: f64, length: Coord) {
+    let electrical = electrical(p.kind);
     let decoration = match (p.inverted, p.clock) {
         (false, false) => PinDecoration::Line,
         (true, false) => PinDecoration::Inverted,
