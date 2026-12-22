@@ -2,6 +2,8 @@
 
 Schematic symbols with their simulation models, for KiCad and Altium libraries.
 
+<img src="docs/tps1689.png" width="320" alt="Symbol of a TPS1689 drawn from its pin list">
+
 - `crates/schematic-tools` (`schematic-tools`): the library. `symbol` draws a symbol from a pin
   list, `spice` reads, checks and edits SPICE model files, `simulation` connects a model to a
   symbol's pins, and `ibis` reads IBIS files.
@@ -12,6 +14,9 @@ schtool symbol part.toml --kicad lib/Parts.kicad_sym --altium lib/Parts.SchLib
 schtool models vendor.lib                 # models, nodes, and what keeps them from simulating
 schtool models vendor.lib --extract AMP1  # one model with everything it needs
 ```
+
+The [specification](docs/spec.md) lists the input and the rules. `cargo doc --open -p
+schematic-tools` has the API.
 
 ## Symbols
 
