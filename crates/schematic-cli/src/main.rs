@@ -10,131 +10,294 @@
 //! prints one with everything it needs.
 //!
 //! `symbol` draws schematic symbols and adds them to the named libraries, which are created
-//! when they do not exist, with their simulation models; `--replace` overwrites symbols of the same name.
+//! when they do not exist, with their simulation models; `--replace` overwrites symbols of the
+//! same name and model files with other content. A model file that a spec reads is never
+//! overwritten, and nothing is written unless every symbol can be added.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use ecad_model::schematic::SchSymbol;
+use ecad_model::schematic::SimModel;
+use schematic_tools::decode_text;
 use schematic_tools::spice::{Library, ModelKind};
 use schematic_tools::symbol::{self, SymbolSpec};
+
+const USAGE: &str = "usage:\n  schtool models <file.lib>... [--extract NAME]\n  schtool symbol \
+                     <symbol.toml|symbol.json>... [--kicad LIB.kicad_sym] [--altium LIB.SchLib] \
+                     [--replace]";
+
+/// Why a command ends early.
+enum Stop {
+    /// The arguments make no sense.
+    Usage(String),
+    /// It failed.
+    Failed(String),
+    /// Nobody reads the output any more, as after `| head`.
+    ClosedPipe,
+}
+
+impl From<String> for Stop {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let done = match args.first().map(String::as_str) {
         Some("symbol") => run_symbol(&args[1..]),
         Some("models") => run_models(&args[1..]),
-        _ => {
-            eprintln!(
-                "usage:\n  schtool models <file.lib>... [--extract NAME]\n  schtool symbol <symbol.toml|symbol.json>... [--kicad LIB.kicad_sym] [--altium LIB.SchLib] [--replace]"
-            );
-            return ExitCode::from(2);
-        }
+        _ => Err(Stop::Usage(String::new())),
     };
     match done {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
+        Ok(()) | Err(Stop::ClosedPipe) => ExitCode::SUCCESS,
+        Err(Stop::Failed(e)) => {
             eprintln!("schtool: {e}");
             ExitCode::FAILURE
+        }
+        Err(Stop::Usage(e)) => {
+            if !e.is_empty() {
+                eprintln!("schtool: {e}");
+            }
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
         }
     }
 }
 
+/// Writes to the standard output.
+fn print(text: &str) -> Result<(), Stop> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(text.as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|e| match e.kind() {
+            ErrorKind::BrokenPipe => Stop::ClosedPipe,
+            _ => Stop::Failed(format!("cannot write the output: {e}")),
+        })
+}
+
 /// Lists the models of SPICE files, or prints one.
-fn run_models(args: &[String]) -> Result<(), String> {
-    let (files, name) = match args {
-        [files @ .., flag, name] if flag == "--extract" => (files, Some(name)),
-        files => (files, None),
-    };
-    for path in files {
-        let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-        // Old model files are often in a Windows code page; their code is ASCII.
-        let library = match Library::parse(&String::from_utf8_lossy(&bytes)) {
-            Ok(library) => library,
-            Err(e) if files.len() > 1 => {
-                eprintln!("schtool: {path}: {e}");
-                continue;
+fn run_models(args: &[String]) -> Result<(), Stop> {
+    let mut files = Vec::new();
+    let mut name = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--extract" => {
+                let given = it.next();
+                name = Some(given.ok_or_else(|| Stop::Usage("--extract needs a name".into()))?);
             }
-            Err(e) => return Err(format!("{path}: {e}")),
-        };
-        if let Some(name) = name {
-            print!("{}", library.extract(name).map_err(|e| e.to_string())?);
-            continue;
+            p if !p.starts_with("--") => files.push(p),
+            other => return Err(Stop::Usage(format!("unknown option {other}"))),
         }
-        println!("{path}: {:?}", library.dialect());
-        for m in library.models().iter().filter(|m| m.parent.is_none()) {
-            let kind = match &m.kind {
-                ModelKind::Subcircuit => "SUBCKT",
-                ModelKind::Model(kind) => kind,
-            };
-            println!("  {} ({kind}): {}", m.name, m.nodes.join(" "));
+    }
+    if files.is_empty() {
+        return Err(Stop::Usage("give a model file".into()));
+    }
+    let mut failed = 0;
+    for path in &files {
+        match models_of(path, name.map(String::as_str)) {
+            Ok(text) => print(&text)?,
+            Err(e) => {
+                failed += 1;
+                eprintln!("schtool: {path}: {e}");
+            }
         }
-        for r in library.check() {
-            println!("  {:?}, line {}: {}", r.severity, r.line, r.message);
-        }
+    }
+    if failed > 0 {
+        return Err(Stop::Failed(format!(
+            "{failed} of {} file(s) failed",
+            files.len()
+        )));
     }
     Ok(())
 }
 
+/// The list of a file's models, or the text of one of them.
+fn models_of(path: &str, name: Option<&str>) -> Result<String, String> {
+    use std::fmt::Write as _;
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let library = Library::parse(&decode_text(&bytes)).map_err(|e| e.to_string())?;
+    let remarks = library.check();
+    if let Some(name) = name {
+        if let Some(r) = remarks.iter().find(|r| r.message.contains("encrypted")) {
+            return Err(format!("line {}: {}", r.line, r.message));
+        }
+        return library.extract(name).map_err(|e| e.to_string());
+    }
+    let mut out = format!("{path}: {:?}\n", library.dialect());
+    for m in library.models().iter().filter(|m| m.parent.is_none()) {
+        let kind = match &m.kind {
+            ModelKind::Subcircuit => "SUBCKT",
+            ModelKind::Model(kind) => kind,
+        };
+        let _ = writeln!(out, "  {} ({kind}): {}", m.name, m.nodes.join(" "));
+    }
+    for r in remarks {
+        let _ = writeln!(out, "  {:?}, line {}: {}", r.severity, r.line, r.message);
+    }
+    Ok(out)
+}
+
+/// A spec with the text of its model, and the files both came from.
+fn read_spec(path: &Path, inputs: &mut BTreeSet<PathBuf>) -> Result<SymbolSpec, String> {
+    let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let text = std::fs::read_to_string(path).map_err(|e| failed(&e))?;
+    inputs.extend(path.canonicalize());
+    let json = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    let spec = if json {
+        SymbolSpec::from_json(&text)
+    } else {
+        SymbolSpec::from_toml(&text)
+    };
+    let mut spec = spec.map_err(|e| failed(&e))?;
+    if let Some(s) = spec.simulation.as_mut().filter(|s| !s.file.is_empty()) {
+        let file = path.with_file_name(&s.file);
+        inputs.extend(file.canonicalize());
+        if s.text.is_empty() {
+            let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            s.text = decode_text(&bytes);
+        }
+    }
+    Ok(spec)
+}
+
+/// The model files of one run.
+struct ModelFiles {
+    /// Files the specs read, which are never written over.
+    inputs: BTreeSet<PathBuf>,
+    /// The text of each file to write. Names that differ only in case are one, as they are in
+    /// SPICE and on some disks.
+    planned: BTreeMap<String, (PathBuf, String)>,
+    /// Whether files with other content may be overwritten.
+    replace: bool,
+}
+
+impl ModelFiles {
+    /// Plans to save the model of the symbol `name` beside each library, and gives its file name.
+    fn add(&mut self, name: &str, model: &SimModel, libraries: &[&Path]) -> Result<String, String> {
+        // A vendor's file often has the model's name: then the symbol's own goes beside it.
+        let names = [model.file.clone(), format!("{name}.{}", model.file)];
+        let free = |file: &&String| {
+            libraries.iter().all(|lib| {
+                let path = lib.with_file_name(file);
+                let input = path.canonicalize().is_ok_and(|p| self.inputs.contains(&p));
+                !input || std::fs::read(&path).is_ok_and(|b| b == model.text.as_bytes())
+            })
+        };
+        let file = names.iter().find(free).ok_or_else(|| {
+            format!(
+                "the model {} would overwrite {}, which it was read from",
+                model.name, names[1]
+            )
+        })?;
+        for lib in libraries {
+            let path = lib.with_file_name(file);
+            let key = path.to_string_lossy().to_lowercase();
+            if let Some((_, text)) = self.planned.get(&key) {
+                if *text == model.text {
+                    continue;
+                }
+                return Err(format!(
+                    "another part of this run has a different model in {}; give one of the two \
+                     models another name",
+                    path.display()
+                ));
+            }
+            let old = existing(&path)?;
+            if !self.replace && old.is_some_and(|old| old != model.text.as_bytes()) {
+                return Err(format!(
+                    "{} already exists with other content, which other parts may use; give the \
+                     model another name, or --replace to overwrite the file",
+                    path.display()
+                ));
+            }
+            self.planned.insert(key, (path, model.text.clone()));
+        }
+        Ok(file.clone())
+    }
+}
+
 /// Draws symbols and adds them to a KiCad and an Altium library.
-fn run_symbol(args: &[String]) -> Result<(), String> {
-    let mut specs = Vec::new();
+fn run_symbol(args: &[String]) -> Result<(), Stop> {
+    let mut paths = Vec::new();
     let (mut kicad, mut altium) = (None, None);
     let mut replace = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        match a.as_str() {
-            "--kicad" => kicad = Some(PathBuf::from(it.next().ok_or("--kicad needs a file")?)),
-            "--altium" => altium = Some(PathBuf::from(it.next().ok_or("--altium needs a file")?)),
-            "--replace" => replace = true,
-            p if !p.starts_with("--") => specs.push(PathBuf::from(p)),
-            other => return Err(format!("unknown option {other}")),
-        }
-    }
-    if specs.is_empty() || kicad.is_none() && altium.is_none() {
-        return Err("give a symbol file and a library to add it to".into());
-    }
-    for path in specs {
-        let text =
-            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let spec = if path.extension().is_some_and(|e| e == "json") {
-            SymbolSpec::from_json(&text)
-        } else {
-            SymbolSpec::from_toml(&text)
+        let mut file = || {
+            let file = it.next().map(PathBuf::from);
+            file.ok_or_else(|| Stop::Usage(format!("{a} needs a file")))
         };
-        let mut spec = spec.map_err(|e| format!("{}: {e}", path.display()))?;
-        if let Some(s) = spec.simulation.as_mut().filter(|s| s.text.is_empty())
-            && !s.file.is_empty()
-        {
-            let file = path.with_file_name(&s.file);
-            let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-            s.text = String::from_utf8_lossy(&bytes).into_owned();
+        match a.as_str() {
+            "--kicad" => kicad = Some(file()?),
+            "--altium" => altium = Some(file()?),
+            "--replace" => replace = true,
+            p if !p.starts_with("--") => paths.push(PathBuf::from(p)),
+            other => return Err(Stop::Usage(format!("unknown option {other}"))),
         }
-        let mut drawn = symbol::build(&spec).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    let libraries: Vec<&Path> = [&kicad, &altium]
+        .into_iter()
+        .flatten()
+        .map(PathBuf::as_path)
+        .collect();
+    if paths.is_empty() || libraries.is_empty() {
+        return Err(Stop::Usage(
+            "give a symbol file and a library to add it to".into(),
+        ));
+    }
+    // Every file is read, and every change made in memory, before the first one is written.
+    let mut inputs = BTreeSet::new();
+    let mut specs = Vec::new();
+    for path in &paths {
+        specs.push((path, read_spec(path, &mut inputs)?));
+    }
+    let mut models = ModelFiles {
+        inputs,
+        planned: BTreeMap::new(),
+        replace,
+    };
+    let mut kicad_text = None;
+    if let Some(lib) = &kicad {
+        let old = existing(lib)?.map(String::from_utf8).transpose();
+        kicad_text = old.map_err(|e| format!("{}: {e}", lib.display()))?;
+    }
+    let mut altium_bytes = None;
+    if let Some(lib) = &altium {
+        altium_bytes = existing(lib)?;
+    }
+    let mut done = Vec::new();
+    for (path, spec) in &specs {
+        let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        let mut drawn = symbol::build(spec).map_err(|e| failed(&e))?;
         for w in &drawn.warnings {
             eprintln!("schtool: {}: {w}", path.display());
         }
-        // KiCad finds the model by its path from the project, Altium by its name.
-        if let (Some(m), Some(lib)) = (&mut drawn.symbol.simulation, &kicad)
+        let name = drawn.symbol.lib_id.clone();
+        if let Some(m) = &mut drawn.symbol.simulation
             && !m.text.is_empty()
         {
-            m.file = lib.with_file_name(&m.file).display().to_string();
+            m.file = models.add(&name, m, &libraries).map_err(|e| failed(&e))?;
+            // KiCad finds the model by its path from the project, Altium by its name.
+            if let Some(lib) = &kicad {
+                m.file = lib.with_file_name(&m.file).display().to_string();
+            }
         }
-        let name = &drawn.symbol.lib_id;
         if let Some(lib) = &kicad {
-            let old = existing(lib)?;
-            let old = old.map(String::from_utf8).transpose();
-            let old = old.map_err(|e| format!("{}: {e}", lib.display()))?;
-            let new = kicad_tools::library::put_symbol(old.as_deref(), &drawn.symbol, replace);
-            let new = new.map_err(|e| e.to_string())?;
-            save(lib, new.as_bytes())?;
-            save_model(lib, &drawn.symbol)?;
-            println!("{name} added to {}", lib.display());
+            let new =
+                kicad_tools::library::put_symbol(kicad_text.as_deref(), &drawn.symbol, replace);
+            kicad_text = Some(new.map_err(|e| format!("{}: {e}", lib.display()))?);
+            done.push(format!("{name} added to {}\n", lib.display()));
         }
         if let Some(lib) = &altium {
             use altium_tools::write;
-            let written = match existing(lib)? {
-                Some(old) => write::add_symbol(&old, &drawn.symbol, replace)
+            let written = match &altium_bytes {
+                Some(old) => write::add_symbol(old, &drawn.symbol, replace)
                     .map_err(|e| format!("{}: {e}", lib.display()))?,
                 None => write::schlib(
                     std::slice::from_ref(&drawn.symbol),
@@ -144,33 +307,42 @@ fn run_symbol(args: &[String]) -> Result<(), String> {
             for d in &written.diagnostics {
                 eprintln!("schtool: Altium: {}", d.message);
             }
-            save(lib, &written.bytes)?;
-            save_model(lib, &drawn.symbol)?;
-            println!("{name} added to {}", lib.display());
+            altium_bytes = Some(written.bytes);
+            done.push(format!("{name} added to {}\n", lib.display()));
         }
     }
-    Ok(())
-}
-
-/// Saves the simulation model beside the library.
-fn save_model(library: &Path, symbol: &SchSymbol) -> Result<(), String> {
-    match &symbol.simulation {
-        Some(m) if !m.text.is_empty() => {
-            let name = Path::new(&m.file).file_name().unwrap_or_default();
-            let path = library.with_file_name(name);
-            save(&path, m.text.as_bytes())?;
-            println!("model saved as {}: add it to the project", path.display());
-            Ok(())
-        }
-        _ => Ok(()),
+    for (path, text) in models.planned.values() {
+        let replaced = match existing(path)? {
+            Some(old) if old == text.as_bytes() => None,
+            old => {
+                save(path, text.as_bytes())?;
+                old
+            }
+        };
+        let what = if replaced.is_some() {
+            "model replaced in"
+        } else {
+            "model saved as"
+        };
+        done.push(format!(
+            "{what} {}: add it to the project\n",
+            path.display()
+        ));
     }
+    if let (Some(lib), Some(text)) = (&kicad, &kicad_text) {
+        save(lib, text.as_bytes())?;
+    }
+    if let (Some(lib), Some(bytes)) = (&altium, &altium_bytes) {
+        save(lib, bytes)?;
+    }
+    print(&done.concat())
 }
 
 /// The file's bytes, or `None` when there is no such file.
 fn existing(path: &Path) -> Result<Option<Vec<u8>>, String> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }

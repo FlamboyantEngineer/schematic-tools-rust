@@ -43,6 +43,8 @@ params = { GAIN = "100k" }
 
 Nodes named like a pin need no entry. A resistor, capacitor or inductor needs no model:
 `element = "R"` with `params = { value = "4k7" }`. Only the chosen model and what it uses go along.
+The model file is named after the model. `schtool` never writes over the file it read the model
+from, and over another file with other content only with `--replace`.
 
 | | KiCad | Altium |
 | --- | --- | --- |

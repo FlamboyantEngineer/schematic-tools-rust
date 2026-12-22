@@ -88,3 +88,14 @@ keep the encoding, so bytes that no edit touches stay.
 - `rename` leaves nodes, parameters and the models of a subcircuit that have the same name. A model
   that several sections define gets the new name in each.
 - `check` warns about `µ` in a value.
+
+## Command line
+
+- Model files are read as UTF-8, UTF-16 with a byte-order mark, or else Windows-1252.
+- `schtool symbol` writes nothing unless every symbol can be added to every library named.
+- The model goes into a file beside the library, named after the model. A file that a spec of the
+  run reads is never written over: the model then goes to `<symbol>.<model>` beside it. Any other
+  file with other content is replaced only with `--replace`, and two symbols of one run that need
+  different models in one file are refused.
+- Without files, or with unknown options, `schtool` shows its usage and exits with 2; it exits with
+  1 when any file failed.
