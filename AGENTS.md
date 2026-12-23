@@ -1,5 +1,19 @@
 # Agent instructions
 
+## Build storage
+
+From this checkout, run `python ../pcb-dev.py --help` and check for the
+`schematic` alias. Use `python ../pcb-dev.py schematic check ::: test` for routine work.
+The v2 launcher locks the checkout and shared host cache, validates both Cargo
+directories and supplies `--locked`. Group dependent stages with `:::`.
+Only PCB Copilot maintains the shared cache. Never run Cargo clean against it.
+
+Without the launcher, explicitly run `python scripts/clean-build.py --preview check --locked`
+then `python scripts/clean-build.py check --locked ::: test --locked` for a cold
+standalone build. This needs the sibling viewer runner. Stop on ownership or
+lock failures. Keep designs, fixtures, exports and evidence outside Cargo outputs.
+For breakpoints set `CARGO_PROFILE_DEV_DEBUG=2` or `CARGO_PROFILE_TEST_DEBUG=2`.
+
 - Read [README.md](README.md) first. Work on a branch and open pull requests into `dev`.
 - Follow the [code quality rules](https://github.com/FlamboyantEngineer/pcb-viewer-rust/blob/dev/docs/code-quality.md): finished work, comments that give reasons, no hidden
   failures, no copied blocks. Run `python3 scripts/check-slop.py` before every commit; CI runs it too.

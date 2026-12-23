@@ -15,7 +15,7 @@ schtool models vendor.lib                 # models, nodes, and what keeps them f
 schtool models vendor.lib --extract AMP1  # one model with everything it needs
 ```
 
-The [specification](docs/spec.md) lists the input and the rules. `cargo doc --open -p
+The [specification](docs/spec.md) lists the input and the rules. `python ../pcb-dev.py schematic doc --open -p
 schematic-tools` has the API.
 
 ## Symbols
@@ -70,6 +70,12 @@ buffers for signal integrity and are not attached to symbols.
 
 ## Building
 
+Use Python 3.11+ and check `python ../pcb-dev.py --help` for `schematic` before local builds.
+The launcher reuses validated shared outputs. For CI or standalone work with the sibling
+viewer available, replace `python ../pcb-dev.py schematic` with `python scripts/clean-build.py`
+and pass `--locked` to each stage. This explicitly cleans the private target once per
+invocation. Chain stages with `:::` to reuse intermediates. See [AGENTS.md](AGENTS.md).
+
 Clone [pcb-viewer-rust](https://github.com/FlamboyantEngineer/pcb-viewer-rust),
 [kicad-tools-rust](https://github.com/FlamboyantEngineer/kicad-tools-rust),
 [altium-tools-rust](https://github.com/FlamboyantEngineer/altium-tools-rust) and
@@ -78,6 +84,6 @@ this repository.
 
 ```sh
 cargo fmt --all --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+python ../pcb-dev.py schematic clippy --locked --all-targets -- -D warnings
+python ../pcb-dev.py schematic test --locked
 ```
