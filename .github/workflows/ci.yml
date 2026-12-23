@@ -56,9 +56,7 @@ jobs:
         run: |
           cargo deny --config ../pcb-viewer-rust/deny.toml --locked check
           cargo machete
-      - name: Lint
+      - name: Lint and test under one cold lease
         working-directory: schematic-tools-rust
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Test
-        working-directory: schematic-tools-rust
-        run: cargo test --locked
+        run: >-
+          python3 scripts/clean-build.py clippy --locked --all-targets -- -D warnings ::: test --locked
