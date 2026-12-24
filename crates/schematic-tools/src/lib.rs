@@ -15,6 +15,7 @@
 
 pub mod edit;
 pub mod ibis;
+mod schema;
 pub mod simulation;
 pub mod spice;
 pub mod symbol;

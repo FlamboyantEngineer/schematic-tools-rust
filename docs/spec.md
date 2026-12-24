@@ -32,10 +32,18 @@ A pin has `numbers` (several are drawn stacked as one pin), `name`, `kind`, and 
 - In a layout, what is the number of one pin and the name of another (a ball `A1` and an address
   `A1`) means the number, with a warning unless the other pin has its own entry.
 
+`PinKind::label` names a kind for people, such as `Open drain`.
+
+## Schemas
+
+`symbol::schema`, `edit::schema` and `simulation::schema` give the JSON Schema of `SymbolSpec`,
+`SymbolEdit` and `Simulation`. They have every field of the type and no other.
+
 ## Edits
 
 `edit::SymbolEdit` holds only what changes: what is absent stays. A field set to null is removed.
-The description and the datasheet change in every copy that a reader gives.
+The description and the datasheet change in every copy that a reader gives. `edit::describe` takes the
+description from `SchSymbol::description` of `ecad-model`; an empty one or `~` does not count.
 
 - `fields` can also set the symbol's own reference, value and footprint, by the names the tool has
   for them: `Reference`, `Value` and `Footprint`, in Altium `Designator` and `Comment`. The
@@ -62,7 +70,11 @@ The description and the datasheet change in every copy that a reader gives.
 - The result holds the chosen model and what it uses, no more.
 - Encrypted models are refused, and so is a model that several HSPICE `.lib` sections define.
 - What is the number of one pin and the name of another means the number, with a warning.
-- A `µ` in a value gives a warning, since not every simulator reads it as micro.
+- A `µ` in a value gives a warning, since not every simulator reads it as micro. So does U+FFFD, the
+  mark that a wrong decoding leaves in its place.
+- `Simulation::take_in` puts the chosen model with what it uses into `text`, from the bytes of a file
+  in any encoding. A text that is there stays, and a plain element takes none.
+- `simulation::is_model_file` knows SPICE and IBIS files by the ending of their name, in any case.
 
 ## SPICE files
 
@@ -88,7 +100,10 @@ keep the encoding, so bytes that no edit touches stay.
   afterwards because of an open bracket or quote. The file is then as it was.
 - `rename` leaves nodes, parameters and the models of a subcircuit that have the same name. A model
   that several sections define gets the new name in each.
-- `check` warns about `µ` in a value.
+- `check` warns about `µ` in a value, and about U+FFFD after a number.
+- `report` lists the models that are not inside a subcircuit, with the dialect and the remarks. With
+  a name it has that model, its text and its remarks only. Of an encrypted file it gives an error
+  with the line of the marker.
 
 ## Command line
 

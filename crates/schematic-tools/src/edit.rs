@@ -11,10 +11,14 @@ use ecad_model::schematic::{
     Field, FieldRole, Pin, PinDecoration, PinElectrical, SchGraphic, SchSymbol,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::Error;
-use crate::simulation::Simulation;
-use crate::symbol::{Edge, Layout, PinKind, PinSpec, SymbolSpec, electrical};
+use crate::schema::{flag, list, object, text};
+use crate::simulation::{self, Simulation};
+use crate::symbol::{
+    Edge, Layout, PinKind, PinSpec, SymbolSpec, electrical, kind_schema, side_schema,
+};
 
 /// The pin grid.
 const GRID: Coord = 2_540_000;
@@ -115,6 +119,56 @@ pub struct NewPin {
     /// Drawn with a clock wedge.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clock: bool,
+}
+
+/// JSON Schema of [`SymbolEdit`].
+pub fn schema() -> Value {
+    let side = side_schema("Puts it after the last pin of this side; the body grows when needed.");
+    let at = json!({"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2,"description":"Wire end of the pin in mm, x to the right and y up, on the 2.54 mm grid. Usually side is enough."});
+    let change = object(
+        &json!({
+            "number": text("The number it has now."),
+            "new_number": text("The new number."),
+            "name": text("With ~{…} around text that has an overbar; empty for the number."),
+            "kind": kind_schema(),
+            "inverted": flag("Inversion bubble."),
+            "clock": flag("Clock wedge."),
+            "side": side,
+            "at": at,
+        }),
+        &["number"],
+    );
+    let new = object(
+        &json!({
+            "number": text("Package pin number."),
+            "name": text("With ~{…} around text that has an overbar; the number when left out."),
+            "kind": kind_schema(),
+            "side": side,
+            "at": at,
+            "unit": {"type":"integer","minimum":1,"description":"The unit it belongs to, the first by default."},
+            "inverted": flag("Inversion bubble."),
+            "clock": flag("Clock wedge."),
+        }),
+        &["number", "kind"],
+    );
+    let mut out = object(
+        &json!({
+            "name": text("New name in the library."),
+            "reference": text("Designator prefix."),
+            "value": text("Value."),
+            "footprint": text("Library:Name, or an empty string for none."),
+            "description": text("One line on what the part is."),
+            "datasheet": text("Web address of the datasheet."),
+            "fields": {"type":"object","additionalProperties":{"type":["string","null"]},"description":"Fields to set, or null to remove."},
+            "pins": list(&change, "Pins to change."),
+            "add_pins": list(&new, "Pins to add."),
+            "remove_pins": list(&json!({"type":"string"}), "Numbers of the pins to remove."),
+            "simulation": simulation::schema(),
+        }),
+        &[],
+    );
+    out["description"] = json!("Changes to a symbol. What is left out stays.");
+    out
 }
 
 /// One unit's pins and drawing.
@@ -512,8 +566,7 @@ fn show_members(before: &SchSymbol, s: &mut SchSymbol) {
     }
 }
 
-/// The names under which readers and tools keep the description, the ones that writers take
-/// first in front.
+/// The names under which readers and tools keep the description.
 const DESCRIPTIONS: [&str; 4] = [
     "COMPONENTDESCRIPTION",
     "Description",
@@ -829,6 +882,21 @@ fn kind(e: PinElectrical) -> PinKind {
     }
 }
 
+/// Whether a property says something: KiCad writes `~` for an empty one.
+fn is_told(value: &str) -> bool {
+    !value.trim().is_empty() && value != "~"
+}
+
+/// The datasheet: the copy that the writers take, else the field in another spelling.
+fn datasheet(s: &SchSymbol) -> &str {
+    let known = ["Datasheet", "datasheet"].into_iter();
+    let known = known.filter_map(|name| s.properties.get(name));
+    let all = s.properties.iter();
+    let all = all.filter(|(key, _)| same_field(key, "Datasheet"));
+    let mut values = known.chain(all.map(|(_, value)| value));
+    values.find(|v| is_told(v)).map_or("", String::as_str)
+}
+
 /// What a symbol holds, as the spec of one like it: its texts, its pins, and which side every
 /// pin is on. Drawings other than a rectangular body do not come along, nor does the simulation
 /// model.
@@ -838,18 +906,11 @@ pub fn describe(s: &SchSymbol) -> SymbolSpec {
         reference: s.designator.trim_end_matches('?').to_owned(),
         value: s.value.clone(),
         footprint: s.footprint.clone().unwrap_or_default(),
+        description: s.description().to_owned(),
+        datasheet: datasheet(s).to_owned(),
         ..SymbolSpec::default()
     };
-    let told = |value: &&String| !value.trim().is_empty() && *value != "~";
-    // The copy that the writers take, else the field in another spelling.
-    let first = |names: &[&str]| {
-        let known = names.iter().filter_map(|n| s.properties.get(*n));
-        let all = s.properties.iter().filter(|(k, _)| same_field(k, names[0]));
-        let mut values = known.chain(all.map(|(_, v)| v)).filter(told);
-        values.next().cloned().unwrap_or_default()
-    };
-    spec.description = first(&DESCRIPTIONS);
-    spec.datasheet = first(&["Datasheet", "datasheet"]);
+    let told = |value: &&String| is_told(value);
     for (key, value) in s.properties.iter().filter(|(_, v)| told(v)) {
         match key.to_ascii_lowercase().as_str() {
             "reference" | "value" | "footprint" | "comment" | "designator" | "datasheet" => {}

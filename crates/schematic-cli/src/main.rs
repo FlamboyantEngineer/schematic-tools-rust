@@ -123,18 +123,19 @@ fn models_of(path: &str, name: Option<&str>) -> Result<String, String> {
     if let Some(r) = library.encryption_error() {
         return Err(format!("line {}: {}", r.line, r.message));
     }
-    if let Some(name) = name {
-        return library.extract(name).map_err(|e| e.to_string());
+    let report = library.report(name).map_err(|e| e.to_string())?;
+    if let Some(text) = report.text {
+        return Ok(text);
     }
-    let mut out = format!("{path}: {:?}\n", library.dialect());
-    for m in library.models().iter().filter(|m| m.parent.is_none()) {
+    let mut out = format!("{path}: {:?}\n", report.dialect);
+    for m in &report.models {
         let kind = match &m.kind {
             ModelKind::Subcircuit => "SUBCKT",
             ModelKind::Model(kind) => kind,
         };
         let _ = writeln!(out, "  {} ({kind}): {}", m.name, m.nodes.join(" "));
     }
-    for r in library.check() {
+    for r in &report.remarks {
         let _ = writeln!(out, "  {:?}, line {}: {}", r.severity, r.line, r.message);
     }
     Ok(out)
@@ -157,9 +158,10 @@ fn read_spec(path: &Path, inputs: &mut BTreeSet<PathBuf>) -> Result<SymbolSpec, 
     if let Some(s) = spec.simulation.as_mut().filter(|s| !s.file.is_empty()) {
         let file = path.with_file_name(&s.file);
         inputs.extend(file.canonicalize());
-        if s.text.is_empty() {
+        if s.text.trim().is_empty() {
             let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-            s.text = decode_text(&bytes);
+            s.take_in(&bytes)
+                .map_err(|e| format!("{}: {e}", file.display()))?;
         }
     }
     Ok(spec)

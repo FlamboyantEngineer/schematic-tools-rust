@@ -4,10 +4,12 @@ use std::collections::BTreeMap;
 
 use ecad_model::schematic::{SimModel, SimNode};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
-use crate::Error;
+use crate::schema::{object, text, texts};
 use crate::spice::{Dialect, Library, ModelKind, Severity};
 use crate::symbol::SymbolSpec;
+use crate::{Error, decode_text};
 
 /// The simulation model a symbol gets.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +36,35 @@ pub struct Simulation {
     pub params: BTreeMap<String, String>,
 }
 
+/// File name endings of SPICE and IBIS files.
+const ENDINGS: [&str; 10] = [
+    "lib", "mod", "mdl", "ckt", "cir", "sub", "spi", "spice", "sp", "ibs",
+];
+
+/// Whether a file is a simulation model by the ending of its name: SPICE, or IBIS, which
+/// [`crate::ibis`] reads.
+pub fn is_model_file(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ending)| ENDINGS.iter().any(|e| e.eq_ignore_ascii_case(ending)))
+}
+
+/// JSON Schema of [`Simulation`].
+pub fn schema() -> Value {
+    let mut out = object(
+        &json!({
+            "model": text("Name of the .subckt or .model. Leave it out for a plain element."),
+            "element": {"type":"string","enum":["R","C","L"],"description":"A plain element without a model; its value goes in params.value."},
+            "file": text("Model file to take the model from, with what it needs."),
+            "text": text("SPICE text instead of a file."),
+            "pins": texts("Pin number or name for each model node, or an empty string to leave a node open. Nodes named like a pin need no entry."),
+            "params": texts("Parameter values for this part."),
+        }),
+        &[],
+    );
+    out["description"] = json!("SPICE model for KiCad and Altium simulation.");
+    out
+}
+
 /// Name without case, bars over it and separators.
 fn plain(name: &str) -> String {
     name.chars()
@@ -43,6 +74,19 @@ fn plain(name: &str) -> String {
 }
 
 impl Simulation {
+    /// Puts the model that is named, with what it needs and no more, from the bytes of its
+    /// [`file`](Self::file) into [`text`](Self::text), so that a later change of the file does not
+    /// matter. A text that is there already stays, and a plain element takes none.
+    ///
+    /// # Errors
+    /// As [`Library::extract`], or when the file is not SPICE.
+    pub fn take_in(&mut self, file: &[u8]) -> Result<(), Error> {
+        if self.text.trim().is_empty() && !self.model.is_empty() {
+            self.text = Library::parse(&decode_text(file))?.extract(&self.model)?;
+        }
+        Ok(())
+    }
+
     /// Checks the model against the symbol's pins and makes the model the library writers take,
     /// with what to look at again. Its file holds the model and what it needs, no more.
     ///
