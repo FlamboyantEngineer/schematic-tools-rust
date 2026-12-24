@@ -12,7 +12,11 @@ Without the launcher, explicitly run `python scripts/clean-build.py --preview ch
 then `python scripts/clean-build.py check --locked ::: test --locked` for a cold
 standalone build. This needs the sibling viewer runner. Stop on ownership or
 lock failures. Keep designs, fixtures, exports and evidence outside Cargo outputs.
-For breakpoints set `CARGO_PROFILE_DEV_DEBUG=2` or `CARGO_PROFILE_TEST_DEBUG=2`.
+Local launcher v2.2 runs incremental dev and test builds without debugging symbols.
+Use `python ../pcb-dev.py schematic --full-debug test` for breakpoints.
+Inspect `python ../pcb-dev.py storage` or `python ../pcb-dev.py doctor` for cache
+pressure. Keep the managed lease through all consumers. Use the normal launcher
+for linked checkouts. Reserve private cold builds for explicit verification or CI.
 
 Create CLI test models and exports with `tests/fixture::Dir` in the CLI crate.
 The viewer manager owns interrupted jobs. Keep the allowed filenames in
