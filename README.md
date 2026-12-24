@@ -72,7 +72,9 @@ buffers for signal integrity and are not attached to symbols.
 ## Building
 
 Use Python 3.11+ and check `python ../pcb-dev.py --help` for `schematic` before local builds.
-The launcher reuses validated shared outputs. For CI or standalone work with the sibling
+With v2.2, local development and tests reuse shared incremental outputs.
+Use `python ../pcb-dev.py schematic --full-debug test` when debugging.
+Inspect storage with `python ../pcb-dev.py storage`. For CI or standalone work with the sibling
 viewer available, replace `python ../pcb-dev.py schematic` with `python scripts/clean-build.py`
 and pass `--locked` to each stage. This explicitly cleans the private target once per
 invocation. Chain stages with `:::` to reuse intermediates. See [AGENTS.md](AGENTS.md).
