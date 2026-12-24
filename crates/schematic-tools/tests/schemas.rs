@@ -1,0 +1,178 @@
+//! The JSON schemas, the names of pin types and the description of a symbol.
+
+use std::collections::BTreeSet;
+
+use ecad_model::schematic::SchSymbol;
+use schematic_tools::edit::{self, NewPin, PinEdit, SymbolEdit};
+use schematic_tools::simulation::{self, Simulation};
+use schematic_tools::symbol::{self, Edge, Layout, PinKind, PinSpec, SymbolSpec};
+use serde_json::{Value, json};
+
+/// A value of each type in a schema, with every property set.
+fn filled(schema: &Value) -> Value {
+    if let Some(all) = schema["enum"].as_array() {
+        return all[0].clone();
+    }
+    match schema["type"].as_str() {
+        Some("string") => json!("1"),
+        Some("boolean") => json!(true),
+        Some("integer") => json!(1),
+        Some("number") => json!(2.54),
+        Some("array") => {
+            let count = schema["maxItems"].as_u64().unwrap_or(1);
+            (0..count).map(|_| filled(&schema["items"])).collect()
+        }
+        Some("object") => match schema["properties"].as_object() {
+            Some(properties) => {
+                let fields = properties
+                    .iter()
+                    .map(|(name, of)| (name.clone(), filled(of)));
+                Value::Object(fields.collect())
+            }
+            None => json!({"A": "1"}),
+        },
+        _ => panic!("no example for {schema}"),
+    }
+}
+
+fn one() -> String {
+    "1".to_owned()
+}
+
+fn simulation() -> Simulation {
+    Simulation {
+        model: one(),
+        element: "R".to_owned(),
+        file: one(),
+        text: one(),
+        pins: [("A".to_owned(), one())].into(),
+        params: [("A".to_owned(), one())].into(),
+    }
+}
+
+// The values below name every field and take none from a default, so that a new field does not compile until it
+// is here, and then fails until the schema has it.
+
+#[test]
+fn the_schema_of_a_symbol_has_every_field() {
+    let spec = SymbolSpec {
+        name: one(),
+        reference: one(),
+        value: one(),
+        description: one(),
+        datasheet: one(),
+        footprint: one(),
+        keywords: vec![one()],
+        fields: [("A".to_owned(), one())].into(),
+        pins: vec![PinSpec {
+            numbers: vec![one()],
+            name: one(),
+            kind: PinKind::Input,
+            group: one(),
+            side: Some(Edge::Left),
+            unit: Some(1),
+            inverted: true,
+            clock: true,
+        }],
+        units: vec![Layout {
+            left: vec![one()],
+            right: vec![one()],
+            top: vec![one()],
+            bottom: vec![one()],
+        }],
+        simulation: Some(simulation()),
+    };
+    let value = filled(&symbol::schema());
+    assert_eq!(serde_json::to_value(&spec).unwrap(), value);
+    assert_eq!(serde_json::from_value::<SymbolSpec>(value).unwrap(), spec);
+    assert_eq!(
+        serde_json::to_value(simulation()).unwrap(),
+        filled(&simulation::schema())
+    );
+}
+
+#[test]
+fn the_schema_of_an_edit_has_every_field() {
+    let edit = SymbolEdit {
+        name: Some(one()),
+        reference: Some(one()),
+        value: Some(one()),
+        footprint: Some(one()),
+        description: Some(one()),
+        datasheet: Some(one()),
+        fields: [("A".to_owned(), Some(one()))].into(),
+        pins: vec![PinEdit {
+            number: one(),
+            new_number: Some(one()),
+            name: Some(one()),
+            kind: Some(PinKind::Input),
+            inverted: Some(true),
+            clock: Some(true),
+            side: Some(Edge::Left),
+            at: Some([2.54; 2]),
+        }],
+        add_pins: vec![NewPin {
+            number: one(),
+            name: one(),
+            kind: PinKind::Input,
+            side: Some(Edge::Left),
+            at: Some([2.54; 2]),
+            unit: Some(1),
+            inverted: true,
+            clock: true,
+        }],
+        remove_pins: vec![one()],
+        simulation: Some(simulation()),
+    };
+    let value = filled(&edit::schema());
+    assert_eq!(serde_json::to_value(&edit).unwrap(), value);
+    assert_eq!(serde_json::from_value::<SymbolEdit>(value).unwrap(), edit);
+}
+
+#[test]
+fn a_pin_type_has_one_name_for_people_and_one_for_files() {
+    let labels: BTreeSet<&str> = PinKind::ALL.iter().map(|kind| kind.label()).collect();
+    assert_eq!(labels.len(), PinKind::ALL.len());
+    assert_eq!(PinKind::TriState.label(), "Tri-state");
+    let schema = symbol::schema();
+    let names = &schema["properties"]["pins"]["items"]["properties"]["kind"]["enum"];
+    assert_eq!(
+        *names,
+        json!([
+            "input",
+            "output",
+            "bidirectional",
+            "tri_state",
+            "open_drain",
+            "open_emitter",
+            "power_input",
+            "power_output",
+            "passive",
+            "no_connect"
+        ])
+    );
+}
+
+#[test]
+fn a_description_is_found_under_every_name_and_empty_ones_do_not_count() {
+    let with = |fields: &[(&str, &str)]| SchSymbol {
+        properties: fields
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+        ..SchSymbol::default()
+    };
+    for (fields, expected) in [
+        (
+            &[("description", ""), ("ki_description", "Op amp")][..],
+            "Op amp",
+        ),
+        (&[("Description", "~"), ("description", "Op amp")], "Op amp"),
+        (&[("DESCRIPTION", "Op amp")], "Op amp"),
+        (&[("Value", "Op amp")], ""),
+    ] {
+        let symbol = with(fields);
+        assert_eq!(edit::description(&symbol), expected, "{fields:?}");
+        assert_eq!(edit::describe(&symbol).description, expected, "{fields:?}");
+    }
+}
