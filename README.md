@@ -77,6 +77,14 @@ viewer available, replace `python ../pcb-dev.py schematic` with `python scripts/
 and pass `--locked` to each stage. This explicitly cleans the private target once per
 invocation. Chain stages with `:::` to reuse intermediates. See [AGENTS.md](AGENTS.md).
 
+Use `python ../pcb-dev.py schematic --preview check` to inspect the shared path
+without creating a local target. Run `python ../pcb-dev.py schematic test -p schtool`
+to check both library formats. Each CLI test writes to a new directory. With
+the viewer fixture manager the directory is inside a marked run in this checkout.
+The next managed test can recover recognized files left by an interrupted run
+after checking the lease. An older standalone runner uses a fresh temporary
+directory per test. Leave unfamiliar files and previous exports alone.
+
 Clone [pcb-viewer-rust](https://github.com/FlamboyantEngineer/pcb-viewer-rust),
 [kicad-tools-rust](https://github.com/FlamboyantEngineer/kicad-tools-rust),
 [altium-tools-rust](https://github.com/FlamboyantEngineer/altium-tools-rust) and
