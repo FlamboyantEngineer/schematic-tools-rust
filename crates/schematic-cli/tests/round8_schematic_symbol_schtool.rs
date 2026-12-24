@@ -1,22 +1,15 @@
 //! What the command line writes, refuses and returns.
 
-use std::path::{Path, PathBuf};
+mod fixture;
+
+use fixture::Dir;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 const PINS: &str = "pins = [{ numbers = [\"1\"], name = \"A\", kind = \"passive\" }, \
                     { numbers = [\"2\"], name = \"K\", kind = \"passive\" }]\n";
 
-/// An empty directory, gone after the test.
-struct Dir(PathBuf);
-
 impl Dir {
-    fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("schtool-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
     fn write(&self, name: &str, bytes: impl AsRef<[u8]>) {
         std::fs::write(self.0.join(name), bytes).unwrap();
     }
@@ -51,17 +44,11 @@ impl Dir {
     }
 }
 
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 const VENDOR: &str = "* Vendor\n.model DX D(IS=1e-14 RS=5)\n.model DY D(IS=2e-14)\n";
 
 #[test]
 fn a_model_file_that_is_read_stays() {
-    let d = Dir::new("vendor");
+    let d = Dir::new();
     d.write("DX.mdl", VENDOR);
     d.part("a", "model = \"DX\"\nfile = \"DX.mdl\"");
     for args in [
@@ -90,7 +77,7 @@ fn a_model_file_that_is_read_stays() {
 
 #[test]
 fn a_part_does_not_change_the_model_of_another() {
-    let d = Dir::new("two");
+    let d = Dir::new();
     for (name, rs) in [("a", 1), ("b", 2)] {
         d.part(
             name,
@@ -121,7 +108,7 @@ fn a_part_does_not_change_the_model_of_another() {
 
 #[test]
 fn nothing_is_written_when_one_library_fails() {
-    let d = Dir::new("junk");
+    let d = Dir::new();
     d.write("bad.SchLib", "junk");
     d.write("a.toml", format!("name = \"A\"\n{PINS}"));
     let (code, _, err) = d.run("symbol a.toml --kicad P.kicad_sym --altium bad.SchLib");
@@ -132,7 +119,7 @@ fn nothing_is_written_when_one_library_fails() {
 
 #[test]
 fn a_damaged_library_stays_as_it_is() {
-    let d = Dir::new("damaged");
+    let d = Dir::new();
     d.write("a.toml", format!("name = \"A\"\n{PINS}"));
     d.write("b.toml", format!("name = \"B\"\n{PINS}"));
     assert_eq!(d.run("symbol a.toml --altium P.SchLib").0, 0);
@@ -151,7 +138,7 @@ fn a_damaged_library_stays_as_it_is() {
 
 #[test]
 fn what_a_library_does_not_hold_is_said() {
-    let d = Dir::new("lost");
+    let d = Dir::new();
     let write = |fields: &str| {
         let head = "name = \"A\"\ndescription = \"one\"\n";
         d.write("a.toml", format!("{head}{fields}\n{PINS}"));
@@ -173,7 +160,7 @@ fn what_a_library_does_not_hold_is_said() {
 
 #[test]
 fn a_pin_past_the_reach_of_altium_is_said() {
-    let d = Dir::new("far");
+    let d = Dir::new();
     // 8000 rows of 2.54 mm: the pins end 10.16 m above and below the origin.
     let gaps = "\"-\", ".repeat(7999);
     let units = format!("units = [{{ left = [\"1\", {gaps}\"2\"] }}]");
@@ -199,7 +186,7 @@ fn a_pin_past_the_reach_of_altium_is_said() {
 
 #[test]
 fn a_code_page_and_utf_16_are_read() {
-    let d = Dir::new("text");
+    let d = Dir::new();
     d.write("m.lib", b".subckt M A K\nC1 A K 10\xb5\n.ends\n");
     let (code, out, _) = d.run("models m.lib --extract M");
     assert_eq!((code, &*out), (0, ".subckt M A K\nC1 A K 10µ\n.ends\n"));
@@ -218,7 +205,7 @@ fn a_code_page_and_utf_16_are_read() {
 
 #[test]
 fn arguments_and_failures_give_an_exit_code() {
-    let d = Dir::new("arguments");
+    let d = Dir::new();
     d.write("a.lib", ".model D1 D(IS=1f)\n.model D2 D\n");
     for args in [
         "models",
@@ -266,7 +253,7 @@ fn arguments_and_failures_give_an_exit_code() {
 
 #[test]
 fn a_closed_pipe_ends_quietly() {
-    let d = Dir::new("pipe");
+    let d = Dir::new();
     // More than a pipe holds.
     let many = ".model D D(IS=1f)\n".repeat(5000);
     d.write("big.lib", many);

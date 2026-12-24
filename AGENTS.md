@@ -14,6 +14,11 @@ standalone build. This needs the sibling viewer runner. Stop on ownership or
 lock failures. Keep designs, fixtures, exports and evidence outside Cargo outputs.
 For breakpoints set `CARGO_PROFILE_DEV_DEBUG=2` or `CARGO_PROFILE_TEST_DEBUG=2`.
 
+Create CLI test models and exports with `tests/fixture::Dir` in the CLI crate.
+The viewer manager owns interrupted jobs. Keep the allowed filenames in
+`pcb_test_scratch.py` in sync when a test needs a new output. Never clear a
+temporary folder by process ID.
+
 - Read [README.md](README.md) first. Work on a branch and open pull requests into `dev`.
 - Follow the [code quality rules](https://github.com/FlamboyantEngineer/pcb-viewer-rust/blob/dev/docs/code-quality.md): finished work, comments that give reasons, no hidden
   failures, no copied blocks. Run `python3 scripts/check-slop.py` before every commit; CI runs it too.
