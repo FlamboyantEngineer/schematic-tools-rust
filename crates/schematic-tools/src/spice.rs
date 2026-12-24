@@ -88,6 +88,20 @@ pub struct Remark {
     pub message: String,
 }
 
+/// What a file has, for listing it or for looking at one of its models. [`Library::report`] makes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Report {
+    /// The dialect.
+    pub dialect: Dialect,
+    /// The models that a symbol can use, in file order, or the one asked for.
+    pub models: Vec<Model>,
+    /// What keeps them from simulating, and what the simulators read differently.
+    pub remarks: Vec<Remark>,
+    /// The text of the one asked for, with everything it needs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
 /// How a model file is encoded. Its code is ASCII, but values (`10µ`) and comments may not be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1307,6 +1321,36 @@ impl Library {
         })
     }
 
+    /// What the file has: all its models but those inside a subcircuit, or with a name only that model, its remarks and
+    /// its text.
+    ///
+    /// # Errors
+    /// When the file is encrypted, or as [`Self::extract`].
+    pub fn report(&self, model: Option<&str>) -> Result<Report, Error> {
+        if let Some(remark) = self.encryption_error() {
+            let (line, message) = (remark.line, remark.message);
+            return Err(Error::Invalid(format!("line {line}: {message}")));
+        }
+        let (part, text) = match model {
+            Some(name) => {
+                let text = self.extract(name)?;
+                (Some(Self::parse(&text)?), Some(text))
+            }
+            None => (None, None),
+        };
+        let from = part.as_ref().unwrap_or(self);
+        let models = from.models.iter().filter(|m| match model {
+            Some(name) => m.parent.is_none() && m.name.eq_ignore_ascii_case(name),
+            None => m.parent.is_none(),
+        });
+        Ok(Report {
+            dialect: from.dialect(),
+            models: models.cloned().collect(),
+            remarks: from.check(),
+            text,
+        })
+    }
+
     /// The dialect the file is written in.
     pub fn dialect(&self) -> Dialect {
         let mut found = Dialect::Generic;
@@ -1457,13 +1501,15 @@ impl Library {
                 0 => String::new(),
                 n => format!(", and so in {n} more lines"),
             };
+            let what = if value.ends_with(char::REPLACEMENT_CHARACTER) {
+                "lost a character when the file was decoded, which was µ if it means micro: write u"
+            } else {
+                "has the character µ, which a simulator may not know and leave out: write u"
+            };
             say(
                 Severity::Warning,
                 line.span.0 + 1,
-                format!(
-                    "{value} has the character µ, which a simulator may not know and leave out: \
-                     write u{more}"
-                ),
+                format!("{value} {what}{more}"),
             );
         }
         for path in self.includes() {
@@ -1782,9 +1828,10 @@ fn closes_list(text: &str) -> bool {
     true
 }
 
-/// The number before the first micro sign of a line, with the sign.
+/// The number before the first micro sign of a line, with the sign. A file that was decoded wrongly has the
+/// replacement character in its place.
 fn micro(text: &str) -> Option<&str> {
-    let is_micro = |c: char| matches!(c, '\u{b5}' | '\u{3bc}');
+    let is_micro = |c: char| matches!(c, '\u{b5}' | '\u{3bc}' | char::REPLACEMENT_CHARACTER);
     text.match_indices(is_micro).find_map(|(i, sign)| {
         let number = text[..i].trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
         (number.len() < i).then(|| &text[number.len()..i + sign.len()])

@@ -16,8 +16,10 @@ use ecad_model::schematic::{
     Field, FieldRole, Pin, PinDecoration, PinElectrical, SchGraphic, SchSymbol, UnitBody,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::Error;
+use crate::schema::{flag, list, object, text, texts};
 use crate::simulation::Simulation;
 
 /// The pin grid, and the distance between neighbouring pins.
@@ -124,6 +126,87 @@ pub enum PinKind {
     Passive,
     /// Not connected inside; must stay open.
     NoConnect,
+}
+
+impl PinKind {
+    /// Every kind.
+    pub const ALL: [Self; 10] = [
+        Self::Input,
+        Self::Output,
+        Self::Bidirectional,
+        Self::TriState,
+        Self::OpenDrain,
+        Self::OpenEmitter,
+        Self::PowerInput,
+        Self::PowerOutput,
+        Self::Passive,
+        Self::NoConnect,
+    ];
+
+    /// The kind in the words of the schematic editors, for people. In a file it is written as in
+    /// `open_drain`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Input => "Input",
+            Self::Output => "Output",
+            Self::Bidirectional => "Bidirectional",
+            Self::TriState => "Tri-state",
+            Self::OpenDrain => "Open drain",
+            Self::OpenEmitter => "Open emitter",
+            Self::PowerInput => "Power input",
+            Self::PowerOutput => "Power output",
+            Self::Passive => "Passive",
+            Self::NoConnect => "Not connected",
+        }
+    }
+}
+
+/// JSON Schema of a [`PinKind`].
+pub(crate) fn kind_schema() -> Value {
+    json!({"type":"string","enum":PinKind::ALL,"description":"Electrical type, as in the pin table of the datasheet."})
+}
+
+/// JSON Schema of an [`Edge`].
+pub(crate) fn side_schema(about: &str) -> Value {
+    json!({"type":"string","enum":[Edge::Left, Edge::Right, Edge::Top, Edge::Bottom],"description":about})
+}
+
+/// JSON Schema of [`SymbolSpec`].
+pub fn schema() -> Value {
+    let names = json!({"type":"array","items":{"type":"string"}});
+    let pin = object(
+        &json!({
+            "numbers": {"type":"array","items":{"type":"string"},"minItems":1,"description":"Package pins. More than one only for pins of one name and net."},
+            "name": text("As printed, with ~{…} around text that has an overbar. Leave it out for connector pins without a printed signal name; the number is then the name."),
+            "kind": kind_schema(),
+            "inverted": flag("Inversion bubble, for an active-low pin."),
+            "clock": flag("Clock wedge."),
+            "group": text("Without units only. Pins in one group stay together."),
+            "side": side_schema("Without units only. The side of the body, in place of the usual one for the pin's kind."),
+            "unit": {"type":"integer","minimum":1,"description":"Without units only. Which unit the pin belongs to."},
+        }),
+        &["numbers", "kind"],
+    );
+    let unit = object(
+        &json!({"left":names,"right":names,"top":names,"bottom":names}),
+        &[],
+    );
+    object(
+        &json!({
+            "name": text("Library name, usually the part number without packing options."),
+            "reference": text("Designator prefix, U by default."),
+            "value": text("Shown below the symbol; the name by default."),
+            "description": text("One line on what the part is."),
+            "datasheet": text("Web address of the datasheet."),
+            "footprint": text("Library:Name of an existing footprint."),
+            "keywords": list(&json!({"type":"string"}), "Words to find the part by."),
+            "fields": texts("More fields, such as Manufacturer and MPN."),
+            "pins": {"type":"array","minItems":1,"items":pin,"description":"Every pin of the package."},
+            "units": list(&unit, "One layout per unit. An entry is a pin name or number, or - for a gap. Left and right go from the top, top and bottom from the left. Without it the pins go by function."),
+            "simulation": crate::simulation::schema(),
+        }),
+        &["name", "pins"],
+    )
 }
 
 /// A side of the body.
