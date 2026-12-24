@@ -76,12 +76,12 @@ fn plain(name: &str) -> String {
 impl Simulation {
     /// Puts the model that is named, with what it needs and no more, from the bytes of its
     /// [`file`](Self::file) into [`text`](Self::text), so that a later change of the file does not
-    /// matter. A text that is there already stays.
+    /// matter. A text that is there already stays, and a plain element takes none.
     ///
     /// # Errors
     /// As [`Library::extract`], or when the file is not SPICE.
     pub fn take_in(&mut self, file: &[u8]) -> Result<(), Error> {
-        if self.text.trim().is_empty() {
+        if self.text.trim().is_empty() && !self.model.is_empty() {
             self.text = Library::parse(&decode_text(file))?.extract(&self.model)?;
         }
         Ok(())
@@ -252,9 +252,7 @@ impl Simulation {
                 Severity::Warning => warnings.push(format!("simulation: {}", r.message)),
             }
         }
-        let micro = |l: &str| {
-            !l.trim_start().starts_with('*') && l.contains(['µ', 'μ', char::REPLACEMENT_CHARACTER])
-        };
+        let micro = |l: &str| !l.trim_start().starts_with('*') && l.contains(['µ', 'μ']);
         if let Some(line) = library.text().lines().find(|l| micro(l))
             && !warnings.iter().any(|w| w.contains('µ'))
         {

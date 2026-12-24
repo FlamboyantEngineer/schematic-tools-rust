@@ -566,8 +566,7 @@ fn show_members(before: &SchSymbol, s: &mut SchSymbol) {
     }
 }
 
-/// The names under which readers and tools keep the description, the ones that writers take
-/// first in front.
+/// The names under which readers and tools keep the description.
 const DESCRIPTIONS: [&str; 4] = [
     "COMPONENTDESCRIPTION",
     "Description",
@@ -888,19 +887,14 @@ fn is_told(value: &str) -> bool {
     !value.trim().is_empty() && value != "~"
 }
 
-/// The first property that says something: the copy that the writers take, else the field in another spelling.
-fn first<'a>(s: &'a SchSymbol, names: &[&str]) -> &'a str {
-    let known = names.iter().filter_map(|n| s.properties.get(*n));
+/// The datasheet: the copy that the writers take, else the field in another spelling.
+fn datasheet(s: &SchSymbol) -> &str {
+    let known = ["Datasheet", "datasheet"].into_iter();
+    let known = known.filter_map(|name| s.properties.get(name));
     let all = s.properties.iter();
-    let all = all.filter(|(k, _)| names.first().is_some_and(|name| same_field(k, name)));
-    let mut values = known.chain(all.map(|(_, v)| v));
+    let all = all.filter(|(key, _)| same_field(key, "Datasheet"));
+    let mut values = known.chain(all.map(|(_, value)| value));
     values.find(|v| is_told(v)).map_or("", String::as_str)
-}
-
-/// One line on what the part is, under whatever name the symbol has it; empty when it says nothing.
-/// [`describe`] gives the same.
-pub fn description(s: &SchSymbol) -> &str {
-    first(s, &DESCRIPTIONS)
 }
 
 /// What a symbol holds, as the spec of one like it: its texts, its pins, and which side every
@@ -912,8 +906,8 @@ pub fn describe(s: &SchSymbol) -> SymbolSpec {
         reference: s.designator.trim_end_matches('?').to_owned(),
         value: s.value.clone(),
         footprint: s.footprint.clone().unwrap_or_default(),
-        description: description(s).to_owned(),
-        datasheet: first(s, &["Datasheet", "datasheet"]).to_owned(),
+        description: s.description().to_owned(),
+        datasheet: datasheet(s).to_owned(),
         ..SymbolSpec::default()
     };
     let told = |value: &&String| is_told(value);

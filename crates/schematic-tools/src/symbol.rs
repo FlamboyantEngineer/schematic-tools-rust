@@ -201,7 +201,7 @@ pub fn schema() -> Value {
             "footprint": text("Library:Name of an existing footprint."),
             "keywords": list(&json!({"type":"string"}), "Words to find the part by."),
             "fields": texts("More fields, such as Manufacturer and MPN."),
-            "pins": {"type":"array","minItems":1,"items":pin,"description":"Every pin of the package."},
+            "pins": list(&pin, "Every pin of the package. An empty list for a mechanical part, which gets a body without pins."),
             "units": list(&unit, "One layout per unit. An entry is a pin name or number, or - for a gap. Left and right go from the top, top and bottom from the left. Without it the pins go by function."),
             "simulation": crate::simulation::schema(),
         }),

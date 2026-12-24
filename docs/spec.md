@@ -42,8 +42,8 @@ A pin has `numbers` (several are drawn stacked as one pin), `name`, `kind`, and 
 ## Edits
 
 `edit::SymbolEdit` holds only what changes: what is absent stays. A field set to null is removed.
-The description and the datasheet change in every copy that a reader gives. `edit::description` finds
-the description under any of its names; an empty one or `~` does not count.
+The description and the datasheet change in every copy that a reader gives. `edit::describe` takes the
+description from `SchSymbol::description` of `ecad-model`; an empty one or `~` does not count.
 
 - `fields` can also set the symbol's own reference, value and footprint, by the names the tool has
   for them: `Reference`, `Value` and `Footprint`, in Altium `Designator` and `Comment`. The
@@ -73,7 +73,7 @@ the description under any of its names; an empty one or `~` does not count.
 - A `µ` in a value gives a warning, since not every simulator reads it as micro. So does U+FFFD, the
   mark that a wrong decoding leaves in its place.
 - `Simulation::take_in` puts the chosen model with what it uses into `text`, from the bytes of a file
-  in any encoding. A text that is there stays.
+  in any encoding. A text that is there stays, and a plain element takes none.
 - `simulation::is_model_file` knows SPICE and IBIS files by the ending of their name, in any case.
 
 ## SPICE files

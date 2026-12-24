@@ -1,4 +1,4 @@
-//! The JSON schemas, the names of pin types and the description of a symbol.
+//! The JSON schemas, the names of pin types and the description in the spec of a symbol.
 
 use std::collections::BTreeSet;
 
@@ -92,6 +92,16 @@ fn the_schema_of_a_symbol_has_every_field() {
 }
 
 #[test]
+fn the_schema_of_a_symbol_takes_a_part_without_pins() {
+    let schema = symbol::schema();
+    assert_eq!(schema["required"], json!(["name", "pins"]));
+    let pins = &schema["properties"]["pins"];
+    assert_eq!(pins["minItems"], Value::Null);
+    let about = pins["description"].as_str().unwrap();
+    assert!(about.contains("mechanical part"), "{about}");
+}
+
+#[test]
 fn the_schema_of_an_edit_has_every_field() {
     let edit = SymbolEdit {
         name: Some(one()),
@@ -172,7 +182,6 @@ fn a_description_is_found_under_every_name_and_empty_ones_do_not_count() {
         (&[("Value", "Op amp")], ""),
     ] {
         let symbol = with(fields);
-        assert_eq!(edit::description(&symbol), expected, "{fields:?}");
         assert_eq!(edit::describe(&symbol).description, expected, "{fields:?}");
     }
 }
