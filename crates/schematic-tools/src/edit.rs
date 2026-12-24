@@ -747,8 +747,12 @@ fn change_pins(
         origins[k].push(Origin::New(index));
     }
     check_numbers(&all, &origins)?;
-    if pins_of(s).all(|(_, pins)| pins.is_empty()) && !known.is_empty() {
-        return invalid("the symbol would have no pins");
+    if !known.is_empty()
+        && all
+            .iter()
+            .all(|(_, pins, graphics)| pins.is_empty() && graphics.is_empty())
+    {
+        return invalid("the symbol would have no pins or graphics");
     }
     Ok(())
 }
@@ -1146,6 +1150,21 @@ mod tests {
     }
 
     #[test]
+    fn removing_the_last_pin_keeps_a_drawable_symbol() {
+        let mut before = regulator();
+        let remove = edit(r#"{"remove_pins":["1","2","3","4","5"]}"#);
+        let (after, _) = apply(&before, &remove).unwrap();
+        assert_eq!(after.pins, []);
+        assert_eq!(after.graphics, before.graphics);
+        let rebuilt = build(&describe(&after)).unwrap();
+        assert_eq!(rebuilt.symbol.pins, []);
+        assert_eq!(rebuilt.symbol.graphics.len(), 1);
+        before.graphics.clear();
+        let error = apply(&before, &remove).unwrap_err().to_string();
+        assert!(error.contains("no pins or graphics"), "{error}");
+    }
+
+    #[test]
     fn mistakes_are_refused() {
         let s = regulator();
         for (json, why) in [
@@ -1162,7 +1181,6 @@ mod tests {
                 r#"{"add_pins":[{"number":"8","kind":"input","unit":2}]}"#,
                 "no unit 2",
             ),
-            (r#"{"remove_pins":["1","2","3","4","5"]}"#, "no pins"),
             (r#"{"value":"REG1"}"#, "changes nothing"),
             (r#"{"pins":[{"number":"1","at":[1e300,0]}]}"#, "at most"),
         ] {

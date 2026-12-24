@@ -56,7 +56,7 @@ pub struct SymbolSpec {
     /// More fields, such as `Manufacturer` and `MPN`. They are written hidden.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fields: BTreeMap<String, String>,
-    /// Every pin of the package, not only those the datasheet's symbol shows.
+    /// Every pin of the package. Use an empty list for a mechanical part.
     pub pins: Vec<PinSpec>,
     /// Where the pins go, one layout per unit. Empty: by function.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -237,16 +237,13 @@ impl<'a> Sides<'a> {
 /// Draws the symbol.
 ///
 /// # Errors
-/// When the spec has no name or pins, a pin has no number or one with a blank in it, two pins
+/// When the spec has no name, a pin has no number or one with a blank in it, two pins
 /// have the same number, or the layout names a pin that does not exist or places one twice; and
 /// when the simulation model does not go with the pins (see [`Simulation::resolve`]).
 pub fn build(spec: &SymbolSpec) -> Result<Symbol, Error> {
     let invalid = |s: String| Err(Error::Invalid(s));
     if spec.name.trim().is_empty() {
         return invalid("the symbol has no name".into());
-    }
-    if spec.pins.is_empty() {
-        return invalid("the symbol has no pins".into());
     }
     // Numbers copied from a table can have blanks around them, which mean nothing.
     let mut trimmed = spec.clone();
@@ -467,6 +464,10 @@ fn push_grouped<'a>(side: &mut Vec<Option<&'a PinSpec>>, p: &'a PinSpec) {
 }
 
 fn by_function(spec: &SymbolSpec) -> Result<Vec<Sides<'_>>, Error> {
+    // Mechanical parts still need a body and fields on the sheet.
+    if spec.pins.is_empty() {
+        return Ok(vec![Sides::default()]);
+    }
     let count = spec.pins.iter().filter_map(|p| p.unit).max().unwrap_or(1);
     if count == 0 || count as usize > spec.pins.len() {
         return Err(Error::Invalid(format!("unit {count} does not exist")));
@@ -826,6 +827,18 @@ mod tests {
 
     fn at<'a>(s: &'a Symbol, number: &str) -> &'a Pin {
         s.symbol.pins.iter().find(|p| p.number == number).unwrap()
+    }
+
+    #[test]
+    fn mechanical_part_has_a_body_but_no_connections() {
+        let spec = SymbolSpec::from_toml("name = 'Spacer'\nreference = 'MP'\npins = []").unwrap();
+        let built = build(&spec).unwrap();
+        assert_eq!(built.warnings, Vec::<String>::new());
+        assert_eq!(built.symbol.pins, []);
+        assert_eq!(built.symbol.graphics.len(), 1);
+        assert_eq!(built.symbol.fields[0].text.text, "MP");
+        assert_eq!(built.symbol.fields[1].text.text, "Spacer");
+        assert!(SymbolSpec::from_toml("name = 'Spacer'").is_err());
     }
 
     #[test]

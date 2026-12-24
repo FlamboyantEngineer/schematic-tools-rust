@@ -12,7 +12,7 @@ TOML or JSON, one symbol. Unknown keys are refused. `name` and `pins` are requir
 | `reference`, `value` | Designator prefix (`U` when absent) and value (the name when absent). |
 | `description`, `datasheet`, `keywords`, `footprint` | Texts of the symbol. |
 | `fields` | More fields by name, written hidden. |
-| `pins` | Every pin of the package, see below. |
+| `pins` | Every pin of the package. Use `[]` for a mechanical part without pins. |
 | `units` | One layout per unit: `left`, `right`, `top`, `bottom` list pins by name or number; `-` is a gap. |
 | `simulation` | The simulation model. |
 
@@ -50,7 +50,8 @@ The description and the datasheet change in every copy that a reader gives.
   so do visible fields beyond it. Units with the same body grow alike.
 - Refused: unknown pins, a new pin number that is empty or has a blank inside, a number that
   another pin of any unit has (one pin that units share, or numbers that were double before, may
-  stay), a symbol without pins, a place more than 1000 mm out, and an edit that changes nothing.
+  stay), removing all pins when there are no graphics, a place more than 1000 mm out, and an edit
+  that changes nothing.
 
 ## Simulation
 
