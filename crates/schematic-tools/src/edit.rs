@@ -1079,19 +1079,49 @@ pub fn changes(before: &SchSymbol, after: &SchSymbol) -> Vec<String> {
         out.push(format!("{}: {}", label(b), what.join(", ")));
     }
     out.extend(new.iter().map(|p| format!("{} added", label(p))));
-    let bodies = |s: &SchSymbol| {
-        let others = s.other_units.iter().map(|u| u.graphics.clone());
-        std::iter::once(s.graphics.clone())
-            .chain(others)
-            .collect::<Vec<_>>()
-    };
-    if bodies(before) != bodies(after) {
-        out.push("Body resized".to_owned());
-    }
+    out.extend(drawing_changes(before, after));
     if before.simulation != after.simulation {
         out.push("Simulation model changed".to_owned());
     }
     out
+}
+
+/// What changed in the drawings of all units: the size of rectangles alone, or which came and went.
+fn drawing_changes(before: &SchSymbol, after: &SchSymbol) -> Option<String> {
+    let all = |s: &SchSymbol| -> Vec<(u32, SchGraphic)> {
+        let own = (s.graphics.iter()).map(|g| (s.unit.max(1), g.clone()));
+        let others =
+            (s.other_units.iter()).flat_map(|u| u.graphics.iter().map(|g| (u.unit, g.clone())));
+        own.chain(others).collect()
+    };
+    let (mut gone, mut new) = (all(before), all(after));
+    gone.retain(|g| match new.iter().position(|n| n == g) {
+        Some(at) => {
+            new.remove(at);
+            false
+        }
+        None => true,
+    });
+    if gone.is_empty() && new.is_empty() {
+        // One that lies over another can still hide something else.
+        return (all(before) != all(after)).then(|| "Drawings in another order".to_owned());
+    }
+    let resized = |(b, a): (&(u32, SchGraphic), &(u32, SchGraphic))| {
+        let mut same = a.clone();
+        let rects = matches!(
+            (&b.1.shape, &a.1.shape),
+            (Shape::Rect { corner_radius: r, .. }, Shape::Rect { corner_radius: s, .. }) if r == s
+        );
+        same.1.shape.clone_from(&b.1.shape);
+        rects && same == *b
+    };
+    if gone.len() == new.len() && gone.iter().zip(&new).all(resized) {
+        return Some("Body resized".to_owned());
+    }
+    let counts = [(new.len(), "added"), (gone.len(), "removed")];
+    let counts = counts.iter().filter(|(n, _)| *n > 0);
+    let counts: Vec<String> = counts.map(|(n, what)| format!("{n} {what}")).collect();
+    Some(format!("Drawings: {}", counts.join(", ")))
 }
 
 #[cfg(test)]
@@ -1198,6 +1228,25 @@ mod tests {
         assert_eq!(ground.position.y + ground.length, low - GRID);
         assert!(warnings[0].contains("pin 2 moved"), "{warnings:?}");
         assert!(changes(&before, &s).contains(&"Body resized".to_owned()));
+    }
+
+    #[test]
+    fn drawings_that_come_and_go_are_named() {
+        let before = regulator();
+        let mut s = before.clone();
+        let mut round = s.graphics[0].clone();
+        if let Shape::Rect { corner_radius, .. } = &mut round.shape {
+            *corner_radius = 1_000_000;
+        }
+        s.graphics.push(round.clone());
+        assert_eq!(changes(&before, &s), ["Drawings: 1 added"]);
+        assert_eq!(changes(&s, &before), ["Drawings: 1 removed"]);
+        s.graphics.swap(0, 1);
+        let mut turned = s.clone();
+        turned.graphics.swap(0, 1);
+        assert_eq!(changes(&s, &turned), ["Drawings in another order"]);
+        s.graphics = vec![round];
+        assert_eq!(changes(&before, &s), ["Drawings: 1 added, 1 removed"]);
     }
 
     #[test]
