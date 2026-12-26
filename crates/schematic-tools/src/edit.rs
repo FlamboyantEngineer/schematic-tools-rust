@@ -659,6 +659,23 @@ fn check_numbers(units: &[Unit<'_>], origins: &[Vec<Origin>]) -> Result<(), Erro
     Ok(())
 }
 
+/// Lets go of the lists of stacked numbers that the edit makes untrue: the pins of such a stack
+/// show their own numbers.
+fn unstack(pins: &mut [Pin], edit: &SymbolEdit) {
+    for first in 0..pins.len() {
+        let Some(count) = pins[first].stack.as_ref().map(|s| s.count) else {
+            continue;
+        };
+        let end = first.saturating_add(count).min(pins.len());
+        let changed = |p: &Pin| {
+            edit.remove_pins.contains(&p.number) || edit.pins.iter().any(|e| e.number == p.number)
+        };
+        if pins[first..end].iter().any(changed) {
+            pins[first].stack = None;
+        }
+    }
+}
+
 fn change_pins(
     s: &mut SchSymbol,
     edit: &SymbolEdit,
@@ -686,6 +703,7 @@ fn change_pins(
     }
     let (mut all, fields) = units(s);
     for (_, pins, _) in &mut all {
+        unstack(pins, edit);
         pins.retain(|p| !edit.remove_pins.contains(&p.number));
     }
     // Numbers can be swapped, so every edit looks a pin up by the number it had.
@@ -785,6 +803,7 @@ fn change_pins(
             hidden: false,
             hidden_net: None,
             pad_numbers: Vec::new(),
+            stack: None,
             ..like.unwrap_or(Pin {
                 show_name: true,
                 show_number: true,

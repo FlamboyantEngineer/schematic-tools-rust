@@ -1,7 +1,7 @@
 //! Edits and drawings at the edges of what libraries hold.
 
 use ecad_model::geometry::{Coord, Shape};
-use ecad_model::schematic::{Pin, PinElectrical, SchSymbol};
+use ecad_model::schematic::{Pin, PinElectrical, PinStack, SchSymbol};
 use schematic_tools::edit::{NewPin, PinEdit, SymbolEdit, apply, describe};
 use schematic_tools::simulation::Simulation;
 use schematic_tools::symbol::{Edge, Layout, PinKind, SymbolSpec, build};
@@ -232,4 +232,29 @@ fn all_pins_of_one_number_change() {
     // Another pin does not get that number.
     let e = apply(&s, &add(&["1"])).unwrap_err().to_string();
     assert!(e.contains("used twice"), "{e}");
+}
+
+/// A KiCad stack shows a list of its numbers. An edit of one of them makes the list untrue, and a
+/// new pin that takes its looks from a stack does not take the list.
+#[test]
+fn an_edited_stack_no_longer_shows_its_old_list() {
+    let mut s = made(CONNECTOR);
+    let mut second = s.pins[0].clone();
+    second.number = "8".into();
+    s.pins[0].stack = Some(Box::new(PinStack {
+        items: vec!["1".into(), "8".into()],
+        lowest: "1".into(),
+        count: 2,
+        ..PinStack::default()
+    }));
+    s.pins.insert(1, second);
+
+    let (added, _) = apply(&s, &add(&["3"])).unwrap();
+    assert_eq!(pin(&added, "1").stack, s.pins[0].stack);
+    assert_eq!(pin(&added, "3").stack, None);
+
+    let mut edit = change("8");
+    edit.new_number = Some("9".into());
+    let (changed, _) = apply(&s, &pins(vec![edit])).unwrap();
+    assert_eq!(pin(&changed, "1").stack, None);
 }
