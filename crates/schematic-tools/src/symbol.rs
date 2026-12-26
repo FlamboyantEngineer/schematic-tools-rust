@@ -260,6 +260,7 @@ impl SymbolSpec {
     ///
     /// # Errors
     /// When the text is not a valid spec.
+    #[cfg(feature = "toml")]
     pub fn from_toml(text: &str) -> Result<Self, Error> {
         toml::from_str(text).map_err(|e| Error::Parse(e.to_string()))
     }
