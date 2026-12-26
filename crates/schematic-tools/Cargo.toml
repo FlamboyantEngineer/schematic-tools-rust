@@ -10,7 +10,12 @@ license.workspace = true
 ecad-model = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-toml = { workspace = true }
+toml = { workspace = true, optional = true }
+
+[features]
+default = ["toml"]
+# Specs as TOML text (`SymbolSpec::from_toml`). JSON always works.
+toml = ["dep:toml"]
 
 [lints]
 workspace = true

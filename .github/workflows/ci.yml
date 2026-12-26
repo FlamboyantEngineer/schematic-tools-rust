@@ -59,4 +59,6 @@ jobs:
       - name: Lint and test under one cold lease
         working-directory: schematic-tools-rust
         run: >-
-          python3 scripts/clean-build.py clippy --locked --all-targets -- -D warnings ::: test --locked
+          python3 scripts/clean-build.py clippy --locked --all-targets -- -D warnings
+          ::: clippy --locked -p schematic-tools --no-default-features -- -D warnings
+          ::: test --locked

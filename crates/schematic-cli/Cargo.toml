@@ -12,8 +12,5 @@ schematic-tools = { workspace = true }
 kicad-tools = { workspace = true }
 altium-tools = { workspace = true }
 
-[dev-dependencies]
-ecad-model = { workspace = true }
-
 [lints]
 workspace = true
