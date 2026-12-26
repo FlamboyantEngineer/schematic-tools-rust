@@ -50,6 +50,8 @@ description from `SchSymbol::description` of `ecad-model`; an empty one or `~` d
   reference and the value cannot be removed. Their drawn texts follow a change.
 - `pins` finds pins by the number they have now, so numbers can be swapped in one edit. When
   several pins of a unit have that number, all of them change, with a warning.
+- A KiCad stack (`Pin::stack`) keeps its list of numbers unless the edit changes or removes one of its
+  pins; then each pin has only its own number.
 - A pin that is named by its number is named by the new one; an empty name gives the number.
 - A hidden pin does not become a power input: it gets passive, with a warning.
 - `add_pins` and a new `side` use the next free place on that side, or `at` in millimetres. At a
