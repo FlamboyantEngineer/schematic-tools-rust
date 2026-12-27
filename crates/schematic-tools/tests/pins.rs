@@ -2,7 +2,7 @@
 
 use ecad_model::board::{Board, Pad, PadKind};
 use ecad_model::geometry::{Coord, Shape, mm};
-use ecad_model::schematic::{Pin, SchSymbol};
+use ecad_model::schematic::{Pin, PinElectrical, SchSymbol};
 use schematic_tools::edit::{self, SymbolEdit};
 use schematic_tools::pads::{PadMap, pad_map};
 use schematic_tools::symbol::{PinKind, PinSpec, Style, SymbolSpec, build, build_with, check};
@@ -148,6 +148,81 @@ fn a_pin_keeps_its_pads_and_what_is_hidden() {
     let new = pin(&after, "8");
     assert!(new.hidden && new.hidden_net.as_deref() == Some("VCC"));
     assert_eq!(new.pad_numbers, ["8", "9"]);
+}
+
+#[test]
+fn hiding_or_adding_a_power_input_avoids_an_implicit_global_net() {
+    let mut part = gate();
+    part.pins[0].kind = PinKind::PowerInput;
+    let mut before = build(&part).unwrap().symbol;
+    let imported = before.pins.iter_mut().find(|p| p.number == "7").unwrap();
+    imported.electrical = PinElectrical::PowerIn;
+    let edit: SymbolEdit = serde_json::from_value(json!({
+        "pins": [{"number": "1", "hidden": true}, {"number": "7", "pads": ["7", "9"]}],
+        "add_pins": [
+            {"number": "8", "name": "VCC", "kind": "power_input", "hidden": true,
+             "hidden_net": "VCC_LOCAL"},
+            {"number": "10", "name": "VDD", "kind": "power_input"}
+        ]
+    }))
+    .unwrap();
+    let (after, warnings) = edit::apply(&before, &edit).unwrap();
+    for n in ["1", "8"] {
+        assert!(pin(&after, n).hidden);
+        assert_eq!(pin(&after, n).electrical, PinElectrical::Passive);
+    }
+    assert_eq!(pin(&after, "8").hidden_net.as_deref(), Some("VCC_LOCAL"));
+    assert_eq!(pin(&after, "7").electrical, PinElectrical::PowerIn);
+    assert_eq!(pin(&after, "10").electrical, PinElectrical::PowerIn);
+    let warned: Vec<_> = warnings
+        .iter()
+        .filter(|w| w.code == codes::HIDDEN_POWER)
+        .flat_map(|w| &w.items)
+        .map(String::as_str)
+        .collect();
+    assert_eq!(warned, ["1", "8"]);
+}
+
+#[test]
+fn a_power_symbol_keeps_its_net_when_its_input_is_hidden() {
+    let before = SchSymbol {
+        power: true,
+        value: "VCC".into(),
+        pins: vec![Pin {
+            number: "1".into(),
+            name: "VCC".into(),
+            electrical: PinElectrical::PowerIn,
+            ..Pin::default()
+        }],
+        ..SchSymbol::default()
+    };
+    let edit: SymbolEdit = serde_json::from_value(json!({
+        "pins": [{"number": "1", "hidden": true}],
+        "add_pins": [{"number": "2", "kind": "power_input", "hidden": true, "at": [0, 2.54]}]
+    }))
+    .unwrap();
+    let (after, warnings) = edit::apply(&before, &edit).unwrap();
+    for n in ["1", "2"] {
+        assert!(pin(&after, n).hidden);
+        assert_eq!(pin(&after, n).electrical, PinElectrical::PowerIn);
+    }
+    assert!(!warnings.iter().any(|w| w.code == codes::HIDDEN_POWER));
+}
+
+#[test]
+fn a_new_pin_inherits_its_neighbours_style_only() {
+    let mut before = build(&gate()).unwrap().symbol;
+    let input = before.pins.iter_mut().find(|p| p.number == "1").unwrap();
+    input.description = "Enable on rising edge".into();
+    input.name_size = mm(1.5);
+    let edit: SymbolEdit = serde_json::from_value(json!({
+        "add_pins": [{"number": "8", "name": "RESET", "kind": "input"}]
+    }))
+    .unwrap();
+    let (after, _) = edit::apply(&before, &edit).unwrap();
+    assert_eq!(pin(&after, "8").name_size, mm(1.5));
+    assert_eq!(pin(&after, "8").description, "");
+    assert_eq!(pin(&after, "1").description, "Enable on rising edge");
 }
 
 #[test]
