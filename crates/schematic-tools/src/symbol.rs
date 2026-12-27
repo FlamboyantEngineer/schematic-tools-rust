@@ -5,8 +5,15 @@
 //! the bottom. With one ([`SymbolSpec::units`]), it puts the pins where the layout says, so a
 //! symbol can look like the one in the datasheet's application circuit.
 //!
+//! Lines and shapes can go over the box ([`SymbolSpec::shapes`]), or in place of it with the wire
+//! ends where a [`Drawing`] puts them.
+//!
 //! The result is an [`SchSymbol`] as the symbol library readers give, for the viewers and the
 //! KiCad and Altium library writers. Pins sit on the 2.54 mm grid of both tools.
+
+mod drawing;
+
+pub use drawing::{Direction, Drawing, Graphic, Paint, Placement, drawing_schema};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,6 +28,7 @@ use serde_json::{Value, json};
 use crate::Error;
 use crate::schema::{flag, list, object, text, texts};
 use crate::simulation::Simulation;
+pub(crate) use drawing::{add_shapes, shapes_schema};
 
 /// The pin grid, and the distance between neighbouring pins.
 const GRID: Coord = 2_540_000;
@@ -63,6 +71,13 @@ pub struct SymbolSpec {
     /// Where the pins go, one layout per unit. Empty: by function.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub units: Vec<Layout>,
+    /// Artwork and wire ends in place of the box and its layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing: Option<Drawing>,
+    /// Shapes at any place, drawn over the box of the automatic layout. Not with `drawing`, which
+    /// has its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shapes: Vec<Graphic>,
     /// The simulation model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simulation: Option<Simulation>,
@@ -191,6 +206,10 @@ pub fn schema() -> Value {
         &json!({"left":names,"right":names,"top":names,"bottom":names}),
         &[],
     );
+    let mut shapes = shapes_schema();
+    shapes["description"] = json!(
+        "Shapes over the automatic box, at any place in mm, X right, Y up. Not with drawing, which has its own."
+    );
     object(
         &json!({
             "name": text("Library name, usually the part number without packing options."),
@@ -203,6 +222,8 @@ pub fn schema() -> Value {
             "fields": texts("More fields, such as Manufacturer and MPN."),
             "pins": list(&pin, "Every pin of the package. An empty list for a mechanical part, which gets a body without pins."),
             "units": list(&unit, "One layout per unit. An entry is a pin name or number, or - for a gap. Left and right go from the top, top and bottom from the left. Without it the pins go by function."),
+            "drawing": drawing_schema(),
+            "shapes": shapes,
             "simulation": crate::simulation::schema(),
         }),
         &["name", "pins"],
@@ -322,8 +343,8 @@ impl<'a> Sides<'a> {
 ///
 /// # Errors
 /// When the spec has no name, a pin has no number or one with a blank in it, two pins
-/// have the same number, or the layout names a pin that does not exist or places one twice; and
-/// when the simulation model does not go with the pins (see [`Simulation::resolve`]).
+/// have the same number, or the layout names a pin that does not exist or places one twice; when a
+/// drawing is mixed with a layout, has impossible geometry or does not place every pin; and when the simulation model does not go with the pins (see [`Simulation::resolve`]).
 pub fn build(spec: &SymbolSpec) -> Result<Symbol, Error> {
     let invalid = |s: String| Err(Error::Invalid(s));
     if spec.name.trim().is_empty() {
@@ -335,6 +356,9 @@ pub fn build(spec: &SymbolSpec) -> Result<Symbol, Error> {
         *n = n.trim().to_owned();
     }
     let spec = &trimmed;
+    if let Some(drawing) = &spec.drawing {
+        drawing.check(spec)?;
+    }
     let mut numbers = BTreeSet::new();
     for p in &spec.pins {
         if p.numbers.is_empty() || p.numbers.iter().any(String::is_empty) {
@@ -439,6 +463,10 @@ pub fn build(spec: &SymbolSpec) -> Result<Symbol, Error> {
         symbol.simulation = Some(model);
         warnings.extend(more);
     }
+    if let Some(drawing) = &spec.drawing {
+        drawing.apply(spec, &mut symbol)?;
+    }
+    add_shapes(&spec.shapes, "shapes", &mut symbol)?;
     Ok(Symbol { symbol, warnings })
 }
 

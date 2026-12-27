@@ -4,8 +4,11 @@ use std::collections::BTreeSet;
 
 use ecad_model::schematic::SchSymbol;
 use schematic_tools::edit::{self, NewPin, PinEdit, SymbolEdit};
+use schematic_tools::shape::Primitive;
 use schematic_tools::simulation::{self, Simulation};
-use schematic_tools::symbol::{self, Edge, Layout, PinKind, PinSpec, SymbolSpec};
+use schematic_tools::symbol::{
+    self, Direction, Drawing, Edge, Graphic, Layout, Paint, PinKind, PinSpec, Placement, SymbolSpec,
+};
 use serde_json::{Value, json};
 
 /// A value of each type in a schema, with every property set.
@@ -13,13 +16,20 @@ fn filled(schema: &Value) -> Value {
     if let Some(all) = schema["enum"].as_array() {
         return all[0].clone();
     }
+    if let Some(first) = schema["anyOf"].get(0) {
+        return filled(first);
+    }
+    if let Some(value) = schema.get("const") {
+        return value.clone();
+    }
     match schema["type"].as_str() {
         Some("string") => json!("1"),
         Some("boolean") => json!(true),
         Some("integer") => json!(1),
         Some("number") => json!(2.54),
         Some("array") => {
-            let count = schema["maxItems"].as_u64().unwrap_or(1);
+            // Points have a fixed length, lists of pins and shapes only a limit.
+            let count = schema["maxItems"].as_u64().filter(|n| *n < 10).unwrap_or(1);
             (0..count).map(|_| filled(&schema["items"])).collect()
         }
         Some("object") => match schema["properties"].as_object() {
@@ -47,6 +57,19 @@ fn simulation() -> Simulation {
         text: one(),
         pins: [("A".to_owned(), one())].into(),
         params: [("A".to_owned(), one())].into(),
+    }
+}
+
+/// The first kind of shape in the schema, a line.
+fn line() -> Graphic {
+    Graphic {
+        shape: Primitive::Line {
+            start: [2.54; 2],
+            end: [2.54; 2],
+        },
+        width: 2.54,
+        fill: Paint::None,
+        unit: Some(1),
     }
 }
 
@@ -80,6 +103,18 @@ fn the_schema_of_a_symbol_has_every_field() {
             top: vec![one()],
             bottom: vec![one()],
         }],
+        drawing: Some(Drawing {
+            shapes: vec![line()],
+            pins: vec![Placement {
+                number: one(),
+                at: [2.54; 2],
+                direction: Direction::Right,
+                length: 2.54,
+            }],
+            show_pin_names: true,
+            show_pin_numbers: true,
+        }),
+        shapes: vec![line()],
         simulation: Some(simulation()),
     };
     let value = filled(&symbol::schema());
@@ -133,6 +168,8 @@ fn the_schema_of_an_edit_has_every_field() {
         }],
         remove_pins: vec![one()],
         simulation: Some(simulation()),
+        add_shapes: vec![line()],
+        remove_shapes: vec![1],
     };
     let value = filled(&edit::schema());
     assert_eq!(serde_json::to_value(&edit).unwrap(), value);

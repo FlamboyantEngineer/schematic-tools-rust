@@ -26,10 +26,13 @@ function: inputs left, outputs right, supplies on top, grounds at the bottom. Wi
 where the datasheet's own symbol has them. Active-low pins get an overbar (`~{NAME}`) or a bubble
 (`inverted`). The result warns about types or inversions that do not go with a pin's name.
 A pin without a name, as on most connectors, is named by its number: 1, 2, 3.
+With `drawing` a symbol has artwork of its own in place of the box, such as a resistor's zigzag or an
+op-amp's triangle: lines, polygons, rectangles, circles and arcs, with every wire end where you put it
+([resistor.json](examples/symbols/resistor.json)). `shapes` draws over the automatic box.
 For a mechanical part such as a spacer, use `pins = []` to draw a body with a reference and value.
 
-`edit::apply` changes a symbol that a library reader gave: its name, fields, pins and simulation
-model. A new pin goes to the next free place on its side and the body grows with it.
+`edit::apply` changes a symbol that a library reader gave: its name, fields, pins, shapes and
+simulation model. A new pin goes to the next free place on its side and the body grows with it.
 `edit::describe` turns a symbol of a library back into a spec.
 
 ## Simulation models

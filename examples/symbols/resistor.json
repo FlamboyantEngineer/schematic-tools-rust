@@ -1,0 +1,19 @@
+{
+  "name": "R", "reference": "R",
+  "pins": [
+    {"numbers": ["1"], "kind": "passive"},
+    {"numbers": ["2"], "kind": "passive"}
+  ],
+  "drawing": {
+    "pins": [
+      {"number": "1", "at": [-5.08, 0], "direction": "right", "length": 2.54},
+      {"number": "2", "at": [5.08, 0], "direction": "left", "length": 2.54}
+    ],
+    "shapes": [
+      {"kind": "polyline", "points": [
+        [-2.54, 0], [-2.1, 1], [-1.27, -1], [-0.42, 1],
+        [0.42, -1], [1.27, 1], [2.1, -1], [2.54, 0]
+      ]}
+    ]
+  }
+}

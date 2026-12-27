@@ -76,6 +76,28 @@ fn a_model_file_that_is_read_stays() {
 }
 
 #[test]
+fn a_symbol_with_its_own_artwork_goes_into_both_libraries() {
+    let d = Dir::new();
+    d.write(
+        "r.json",
+        include_str!("../../../examples/symbols/resistor.json"),
+    );
+    let (code, _, err) = d.run("symbol r.json --kicad P.kicad_sym --altium P.SchLib");
+    assert_eq!((code, err.as_str()), (0, ""));
+    let kicad = kicad_tools::read_symbol_library("", &d.read("P.kicad_sym")).unwrap();
+    let altium = std::fs::read(d.0.join("P.SchLib")).unwrap();
+    let altium = altium_tools::read_schlib("", &altium).unwrap();
+    for read in [kicad, altium] {
+        let graphics = &read.symbols[0].graphics;
+        assert!(
+            matches!(&graphics[..], [g] if matches!(&g.shape,
+                ecad_model::geometry::Shape::Polyline { points } if points.len() == 8)),
+            "{graphics:?}"
+        );
+    }
+}
+
+#[test]
 fn a_part_does_not_change_the_model_of_another() {
     let d = Dir::new();
     for (name, rs) in [("a", 1), ("b", 2)] {

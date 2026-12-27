@@ -4,6 +4,10 @@
 //! reader gives, and the library writers put the difference into the file. [`describe`] gives
 //! what a symbol holds as the [`SymbolSpec`] that draws one like it.
 
+mod shapes;
+
+pub use shapes::{ShapeDescription, describe_shapes};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use ecad_model::geometry::{Coord, Point, Shape, mm, to_mm};
@@ -17,7 +21,8 @@ use crate::Error;
 use crate::schema::{flag, list, object, text};
 use crate::simulation::{self, Simulation};
 use crate::symbol::{
-    Edge, Layout, PinKind, PinSpec, SymbolSpec, electrical, kind_schema, side_schema,
+    Edge, Graphic, Layout, PinKind, PinSpec, SymbolSpec, add_shapes, electrical, kind_schema,
+    shapes_schema, side_schema,
 };
 
 /// The pin grid.
@@ -61,6 +66,12 @@ pub struct SymbolEdit {
     /// The simulation model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub simulation: Option<Simulation>,
+    /// Shapes to draw, after those that are there.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub add_shapes: Vec<Graphic>,
+    /// Shapes to take out, by [`ShapeDescription::index`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub remove_shapes: Vec<usize>,
 }
 
 /// What changes in a pin.
@@ -164,6 +175,8 @@ pub fn schema() -> Value {
             "add_pins": list(&new, "Pins to add."),
             "remove_pins": list(&json!({"type":"string"}), "Numbers of the pins to remove."),
             "simulation": simulation::schema(),
+            "add_shapes": shapes_schema(),
+            "remove_shapes": list(&json!({"type":"integer","minimum":0}), "Shapes to take out, by their index in the symbol as it was read. To change one, remove it and add the new one."),
         }),
         &[],
     );
@@ -398,13 +411,16 @@ fn grow(units: &mut [Unit<'_>], fields: &mut [Field], k: usize, pin: &Pin) {
     }
 }
 
-/// The changed symbol, and what its reader should look at.
+/// The changed symbol, and what its reader should look at. Shapes go first, then the rest changes,
+/// and new shapes come last, so a removed box can be replaced by a larger one.
 ///
 /// # Errors
 /// When the edit names a pin that does not exist, gives two pins one number, leaves no place for
-/// a pin, removes the reference or the value, or the simulation model does not go with the pins.
+/// a pin, removes the reference or the value, or the simulation model does not go with the pins;
+/// and when a shape to remove is not there or a new one cannot be drawn.
 pub fn apply(before: &SchSymbol, edit: &SymbolEdit) -> Result<(SchSymbol, Vec<String>), Error> {
     let mut s = before.clone();
+    shapes::remove(&mut s, &edit.remove_shapes)?;
     let mut warnings = Vec::new();
     let edit = &own_fields(before, edit, &mut warnings)?;
     if let Some(name) = &edit.name {
@@ -463,6 +479,7 @@ pub fn apply(before: &SchSymbol, edit: &SymbolEdit) -> Result<(SchSymbol, Vec<St
             simulation::connected_pins(&model.nodes)?;
         }
     }
+    add_shapes(&edit.add_shapes, "add_shapes", &mut s)?;
     if s == *before {
         return invalid("the edit changes nothing");
     }
@@ -1130,10 +1147,7 @@ pub fn changes(before: &SchSymbol, after: &SchSymbol) -> Vec<String> {
 /// What changed in the drawings of all units: the size of rectangles alone, or which came and went.
 fn drawing_changes(before: &SchSymbol, after: &SchSymbol) -> Option<String> {
     let all = |s: &SchSymbol| -> Vec<(u32, SchGraphic)> {
-        let own = (s.graphics.iter()).map(|g| (s.unit.max(1), g.clone()));
-        let others =
-            (s.other_units.iter()).flat_map(|u| u.graphics.iter().map(|g| (u.unit, g.clone())));
-        own.chain(others).collect()
+        (shapes::drawings(s).map(|(unit, g)| (unit, g.clone()))).collect()
     };
     let (mut gone, mut new) = (all(before), all(after));
     gone.retain(|g| match new.iter().position(|n| n == g) {

@@ -1,6 +1,6 @@
 //! Schematic symbols, and the simulation models that go with them.
 //!
-//! [`symbol`] draws a part's symbol from its pin list. The KiCad and Altium library writers
+//! [`symbol`] draws a part's symbol from its pin list, as a box or with artwork of its own. The KiCad and Altium library writers
 //! are in `kicad-tools` and `altium-tools`; this crate never reads or writes files.
 
 #![cfg_attr(
@@ -16,6 +16,7 @@
 pub mod edit;
 pub mod ibis;
 mod schema;
+pub mod shape;
 pub mod simulation;
 pub mod spice;
 pub mod symbol;

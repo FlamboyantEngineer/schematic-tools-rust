@@ -14,6 +14,8 @@ TOML or JSON, one symbol. Unknown keys are refused. `name` and `pins` are requir
 | `fields` | More fields by name, written hidden. |
 | `pins` | Every pin of the package. Use `[]` for a mechanical part without pins. |
 | `units` | One layout per unit: `left`, `right`, `top`, `bottom` list pins by name or number; `-` is a gap. |
+| `drawing` | [Artwork](#artwork) and wire ends in place of the box and its layout. |
+| `shapes` | Shapes over the box, each in its `unit`. Not with `drawing`. |
 | `simulation` | The simulation model. |
 
 A pin has `numbers` (several are drawn stacked as one pin), `name`, `kind`, and optionally `group`,
@@ -34,10 +36,64 @@ A pin has `numbers` (several are drawn stacked as one pin), `name`, `kind`, and 
 
 `PinKind::label` names a kind for people, such as `Open drain`.
 
+## Artwork
+
+With `drawing`, the given graphics and wire ends replace the automatic layout. `units` and the pin keys
+`group` and `side` are then an error. The `unit` of pins and of shapes, 1 when absent, makes several
+units; each has a pin and is drawn about its own origin. Pin checks, electrical types, stacked pins,
+fields and the simulation model stay those of any symbol.
+[resistor.json](../examples/symbols/resistor.json) is a complete example.
+
+- `drawing.pins` has one placement for each entry in `pins`, from 0 to 4096.
+  A mechanical drawing has two empty pin lists and at least one shape.
+  `number` is the first number of that entry. The order of placements does not matter.
+  Missing, repeated and unknown placements are errors.
+- The wire connects at `at`, a point `[x, y]` in millimetres, X right and
+  Y up. The pin extends from there toward the body in `direction` (`right`, `up`, `left`
+  or `down`) by `length` (0 to 500 mm). Drawing coordinates range from -500 to 500 mm on
+  each axis. Coordinates are converted to integer nanometres without snapping to a grid.
+- Stacked pins share one placement. Separate placements in one unit must have distinct
+  wire ends.
+- `drawing.showPinNames` and `drawing.showPinNumbers` default to `false`.
+  They control the labels independently of the electrical names and numbers.
+- With one or more pins all pointing up or down, the reference and value go to the right
+  of the symbol. Otherwise the reference goes above and the value below.
+
+The caller checks that the body ends of the pins meet the artwork and that labels are clear.
+
+- `drawing.shapes` contains 1 to 1024 shapes in drawing order.
+  Each `kind` takes the geometry below. Points use the same units and axes as pins.
+
+| `kind` | Geometry |
+| --- | --- |
+| `line` | Two distinct points, `start` and `end` |
+| `polyline` | An open path of 2 to 4096 `points` |
+| `polygon` | A closed path of 3 to 4096 `points` with nonzero signed area |
+| `rect` | Opposite corners `start` and `end` with nonzero width and height, and `cornerRadius` from 0 (default) to half the shorter side |
+| `circle` | `center` and `radius` |
+| `arc` | `center`, `radius`, `startAngle` and `sweep` |
+
+- `width` is the stroke width in millimetres, from 0.001 to 5, with a
+  default of 0.254. Polygons, rectangles and circles accept `fill` of `none` (default),
+  `outline` or `background`. Open paths cannot be filled.
+- Consecutive vertices must differ. All polylines and polygons together
+  may have at most 16384 vertices.
+- A radius is 0.001 to 500 mm. An arc starts at `startAngle`, from -360 to
+  360 degrees measured counter-clockwise from positive X. A positive `sweep` runs
+  counter-clockwise, a negative one clockwise. Its magnitude must be greater than zero
+  and less than 360 degrees.
+
+  `shape::Primitive` is one shape for other drawings too.
+
+For an LED, draw the diode with a polygon, a bar on the cathode side and two outward
+arrows. Check the pin numbers against the footprint and the polarity against the datasheet.
+
 ## Schemas
 
 `symbol::schema`, `edit::schema` and `simulation::schema` give the JSON Schema of `SymbolSpec`,
-`SymbolEdit` and `Simulation`. They have every field of the type and no other.
+`SymbolEdit` and `Simulation`. They have every field of the type and no other. `symbol::drawing_schema`
+is that of the `drawing` field alone. A schema does not say whether the geometry can be drawn: `build`
+does.
 
 ## Edits
 
@@ -61,6 +117,11 @@ description from `SchSymbol::description` of `ecad-model`; an empty one or `~` d
   free place a pin is as long as its neighbours there, so it ends on the body.
 - The body grows when a pin needs room. Pins on an edge that moves go with it, with a warning, and
   so do visible fields beyond it. Units with the same body grow alike.
+- `remove_shapes` takes out shapes before all else, and `add_shapes` draws the graphics of
+  [Artwork](#artwork) last, over what is there. A shape is named by its index in
+  `edit::describe_shapes`, through all units. An unknown index is an error.
+- `edit::describe_shapes` gives each shape with its unit, geometry, line width and fill, in the words of
+  `add_shapes`. A shape that has none, such as an ellipse, has the box around it.
 - Refused: unknown pins, a new pin number that is empty or has a blank inside, a number that
   another pin of any unit has (one pin that units share, or numbers that were double before, may
   stay), removing all pins when there are no graphics, a place more than 1000 mm out, and an edit
