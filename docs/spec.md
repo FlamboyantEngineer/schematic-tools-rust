@@ -146,7 +146,12 @@ description from `SchSymbol::description` of `ecad-model`; an empty one or `~` d
 - `pads`, `hidden` and `hidden_net` change as in a spec: an empty list is the pad of the number again, and
   an empty net none.
 - A pin that is named by its number is named by the new one; an empty name gives the number.
-- A hidden pin does not become a power input: it gets passive, with a warning.
+- On an ordinary symbol, adding a hidden power input, hiding a power input or making a hidden
+  pin a power input makes it passive with a warning. This avoids an implicit global net in KiCad.
+  An explicit Altium `hidden_net` stays in place. Other edits preserve an existing hidden supply.
+  A KiCad power symbol keeps its power inputs even when hidden so its value still names the
+  local or global net.
+- A new pin takes its drawing style from a neighbour and starts with an empty description.
 - `add_pins` and a new `side` use the next free place on that side, or `at` in millimetres. At a
   free place a pin is as long as its neighbours there, so it ends on the body, and as far from the last
   one as the closest two pins on that side are from each other, 2.54 mm when there are less than two.

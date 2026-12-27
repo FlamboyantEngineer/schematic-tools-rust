@@ -854,6 +854,7 @@ fn change_pins(
             });
         }
     }
+    let power = s.power;
     let (mut all, fields) = units(s);
     for (_, pins, _) in &mut all {
         unstack(pins, edit);
@@ -883,7 +884,7 @@ fn change_pins(
             }
             for i in places {
                 let before = all[k].1[i].clone();
-                change_pin(&mut all[k], i, e, warnings)?;
+                change_pin(&mut all[k], i, e, power, warnings)?;
                 if !moves(e) {
                     continue;
                 }
@@ -950,6 +951,7 @@ fn change_pins(
                 new.name.clone()
             },
             number,
+            description: String::new(),
             position,
             direction: direction(to),
             length: place.map_or(GRID, |(_, l)| l),
@@ -968,6 +970,7 @@ fn change_pins(
                 ..Pin::default()
             })
         };
+        avoid_global_net(&mut pin, &new.number, power, warnings);
         pin.pad_numbers = pad_numbers(&pin.number, &new.pads);
         decorate(&mut pin, Some(new.inverted), Some(new.clock));
         grow(&mut all, fields, k, &pin);
@@ -991,11 +994,26 @@ fn net_name(name: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_owned())
 }
 
+/// KiCad joins a hidden power input to the global net of its name. A power symbol
+/// needs the input to name its net by the symbol value, even when the pin is hidden.
+fn avoid_global_net(pin: &mut Pin, number: &str, power: bool, warnings: &mut Vec<Diagnostic>) {
+    if !power && pin.hidden && pin.electrical == PinElectrical::PowerIn {
+        pin.electrical = PinElectrical::Passive;
+        let message = format!(
+            "pin {number} is hidden and became passive: as a power input it would join the global \
+             net {} in KiCad",
+            pin.name
+        );
+        warnings.push(about_pins(codes::HIDDEN_POWER, message, [number]));
+    }
+}
+
 /// Changes one pin of a unit; the body stays.
 fn change_pin(
     (_, pins, graphics): &mut Unit<'_>,
     i: usize,
     e: &PinEdit,
+    power: bool,
     warnings: &mut Vec<Diagnostic>,
 ) -> Result<(), Error> {
     if let Some(to) = e.side
@@ -1029,20 +1047,14 @@ fn change_pin(
     if let Some(net) = &e.hidden_net {
         pin.hidden_net = net_name(net);
     }
+    let was_hidden = pin.hidden;
     pin.hidden = e.hidden.unwrap_or(pin.hidden);
-    match e.kind {
-        // KiCad joins a hidden power input to the global net of its name.
-        Some(PinKind::PowerInput) if pin.hidden => {
-            pin.electrical = PinElectrical::Passive;
-            let message = format!(
-                "pin {} is hidden and became passive: as a power input it would join the global \
-                 net {} in KiCad",
-                e.number, pin.name
-            );
-            warnings.push(about_pins(codes::HIDDEN_POWER, message, [&e.number]));
-        }
-        Some(kind) => pin.electrical = electrical(kind),
-        None => {}
+    if let Some(kind) = e.kind {
+        pin.electrical = electrical(kind);
+    }
+    // Keep an imported hidden supply intact when editing unrelated fields.
+    if !was_hidden || e.kind.is_some() {
+        avoid_global_net(pin, &e.number, power, warnings);
     }
     decorate(pin, e.inverted, e.clock);
     if let Some(to) = e.side {
