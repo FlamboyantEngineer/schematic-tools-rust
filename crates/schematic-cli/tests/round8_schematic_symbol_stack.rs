@@ -11,7 +11,9 @@ fn the_kicad_library_has_no_hidden_power_input() {
         pins = [{ numbers = ["4", "9"], name = "GND", kind = "power_input" }]
     "#;
     let s = build(&SymbolSpec::from_toml(spec).unwrap()).unwrap().symbol;
-    let text = kicad_tools::library::put_symbol(None, &s, false).unwrap();
+    let text = kicad_tools::library::put_symbol(None, &s, false)
+        .unwrap()
+        .text;
     let read = kicad_tools::read_symbol_library("", &text).unwrap();
     let pins = read.symbols[0].pins.iter();
     let pins: Vec<_> = pins

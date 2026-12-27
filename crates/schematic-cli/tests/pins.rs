@@ -47,7 +47,9 @@ fn both_libraries_keep_pin_types_and_inversion() {
     };
     let symbol = build(&spec).unwrap().symbol;
 
-    let text = kicad_tools::library::put_symbol(None, &symbol, false).unwrap();
+    let text = kicad_tools::library::put_symbol(None, &symbol, false)
+        .unwrap()
+        .text;
     let kicad = kicad_tools::read_any("a.kicad_sym", &text).unwrap();
     let written = altium_tools::write::schlib(
         std::slice::from_ref(&symbol),

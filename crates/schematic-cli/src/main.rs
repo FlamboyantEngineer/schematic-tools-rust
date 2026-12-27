@@ -2,16 +2,20 @@
 //!
 //! ```text
 //! schtool symbol <symbol.toml|symbol.json>... [--kicad LIB.kicad_sym] [--altium LIB.SchLib]
-//!                [--replace]
-//! schtool models <file.lib>... [--extract NAME]
+//!                [--project DIR] [--replace]
+//! schtool models <file.lib|file.ibs>... [--extract NAME] [--json] [--strict]
 //! ```
 //!
-//! `models` lists the SPICE models of files and what to know before using them; `--extract`
-//! prints one with everything it needs.
+//! `models` lists the SPICE models of files and what to know before using them, and the pins of IBIS
+//! files; `--extract` prints one model with everything it needs, and `--json` gives either as data.
+//! With `--strict` it fails when a model does not simulate. Files that a SPICE file includes are read
+//! from its folder.
 //!
 //! `symbol` draws schematic symbols and adds them to the named libraries, which are created
 //! when they do not exist, with their simulation models; `--replace` overwrites symbols of the
-//! same name and model files with other content. A model file that a spec reads is never
+//! same name and model files with other content. A KiCad symbol names its model file as seen from the
+//! folder `--project`: when it is not given, the nearest folder above the library with a `.kicad_pro`
+//! file, or the current folder. A model file that a spec reads is never
 //! overwritten, and nothing is written unless every symbol can be added.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,14 +23,17 @@ use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use ecad_model::Severity;
 use ecad_model::schematic::SimModel;
-use schematic_tools::decode_text;
-use schematic_tools::spice::{Library, ModelKind};
+use schematic_tools::ibis::Ibis;
+use schematic_tools::model_file::ModelFile;
+use schematic_tools::spice::{Library, ModelKind, Report};
 use schematic_tools::symbol::{self, SymbolSpec};
+use serde::Serialize;
 
-const USAGE: &str = "usage:\n  schtool models <file.lib>... [--extract NAME]\n  schtool symbol \
-                     <symbol.toml|symbol.json>... [--kicad LIB.kicad_sym] [--altium LIB.SchLib] \
-                     [--replace]";
+const USAGE: &str = "usage:\n  schtool models <file.lib|file.ibs>... [--extract NAME] [--json] \
+                     [--strict]\n  schtool symbol <symbol.toml|symbol.json>... [--kicad \
+                     LIB.kicad_sym] [--altium LIB.SchLib] [--project DIR] [--replace]";
 
 /// Why a command ends early.
 enum Stop {
@@ -78,10 +85,35 @@ fn print(text: &str) -> Result<(), Stop> {
         })
 }
 
-/// Lists the models of SPICE files, or prints one.
+/// What `models` found in one file, as `--json` gives it.
+#[derive(Serialize)]
+struct Listing<'a> {
+    file: &'a str,
+    #[serde(flatten)]
+    found: Found,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "format", rename_all = "snake_case")]
+enum Found {
+    Spice {
+        report: Report,
+    },
+    Ibis {
+        ibis: Ibis,
+    },
+    /// The file could not be read or lacks the model.
+    #[serde(untagged)]
+    Failed {
+        error: String,
+    },
+}
+
+/// Lists the models of model files, or prints one.
 fn run_models(args: &[String]) -> Result<(), Stop> {
     let mut files = Vec::new();
     let mut name = None;
+    let (mut json, mut strict) = (false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -89,6 +121,8 @@ fn run_models(args: &[String]) -> Result<(), Stop> {
                 let given = it.next();
                 name = Some(given.ok_or_else(|| Stop::Usage("--extract needs a name".into()))?);
             }
+            "--json" => json = true,
+            "--strict" => strict = true,
             p if !p.starts_with("--") => files.push(p),
             other => return Err(Stop::Usage(format!("unknown option {other}"))),
         }
@@ -97,14 +131,35 @@ fn run_models(args: &[String]) -> Result<(), Stop> {
         return Err(Stop::Usage("give a model file".into()));
     }
     let mut failed = 0;
-    for path in &files {
-        match models_of(path, name.map(String::as_str)) {
-            Ok(text) => print(&text)?,
-            Err(e) => {
-                failed += 1;
-                eprintln!("schtool: {path}: {e}");
+    let mut all = Vec::new();
+    for file in &files {
+        let found = models_of(Path::new(file), name.map(String::as_str));
+        let found = found.unwrap_or_else(|error| Found::Failed { error });
+        failed += usize::from(match &found {
+            Found::Failed { error } => {
+                eprintln!("schtool: {file}: {error}");
+                true
             }
+            Found::Spice { report } if strict => {
+                let mut remarks = report.remarks.iter();
+                let broken = remarks.any(|r| r.severity == Severity::Error);
+                if broken {
+                    eprintln!("schtool: {file}: has models that do not simulate");
+                }
+                broken
+            }
+            Found::Spice { .. } | Found::Ibis { .. } => false,
+        });
+        let listing = Listing { file, found };
+        if json {
+            all.push(listing);
+        } else {
+            print(&listing.text())?;
         }
+    }
+    if json {
+        let text = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
+        print(&format!("{text}\n"))?;
     }
     if failed > 0 {
         return Err(Stop::Failed(format!(
@@ -115,30 +170,78 @@ fn run_models(args: &[String]) -> Result<(), Stop> {
     Ok(())
 }
 
-/// The list of a file's models, or the text of one of them.
-fn models_of(path: &str, name: Option<&str>) -> Result<String, String> {
-    use std::fmt::Write as _;
+/// The models of a file, or one of them.
+fn models_of(path: &Path, name: Option<&str>) -> Result<Found, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let library = Library::parse(&decode_text(&bytes)).map_err(|e| e.to_string())?;
-    if let Some(r) = library.encryption_error() {
-        return Err(format!("line {}: {}", r.line, r.message));
+    let library = match ModelFile::read(&bytes).map_err(|e| e.to_string())? {
+        ModelFile::Ibis(ibis) if name.is_none() => return Ok(Found::Ibis { ibis }),
+        ModelFile::Ibis(_) => return Err("an IBIS file has no SPICE models to extract".into()),
+        ModelFile::Spice(_) => {
+            Library::read_with(&bytes, &mut |name| std::fs::read(beside(path, name)).ok())
+                .map_err(|e| e.to_string())?
+        }
+    };
+    let report = library.report(name).map_err(|e| e.reason())?;
+    Ok(Found::Spice { report })
+}
+
+/// The file that `path` includes as `name`. Files from Windows have `\` between folders.
+fn beside(path: &Path, name: &str) -> PathBuf {
+    let given = path.with_file_name(name);
+    if given.exists() {
+        given
+    } else {
+        path.with_file_name(name.replace('\\', "/"))
     }
-    let report = library.report(name).map_err(|e| e.to_string())?;
-    if let Some(text) = report.text {
-        return Ok(text);
+}
+
+impl Listing<'_> {
+    /// The list for people, or the text of the model that was asked for.
+    fn text(&self) -> String {
+        use std::fmt::Write as _;
+        let file = self.file;
+        let mut out = String::new();
+        match &self.found {
+            Found::Spice { report } => {
+                if let Some(text) = &report.text {
+                    return text.clone();
+                }
+                let _ = writeln!(out, "{file}: {:?}", report.dialect);
+                for m in &report.models {
+                    let kind = match &m.kind {
+                        ModelKind::Subcircuit => "SUBCKT",
+                        ModelKind::Model(kind) => kind,
+                    };
+                    let _ = writeln!(out, "  {} ({kind}): {}", m.name, m.nodes.join(" "));
+                }
+                for r in &report.remarks {
+                    let severity = match r.severity {
+                        Severity::Error => "error",
+                        Severity::Warning => "warning",
+                        Severity::Info => "note",
+                    };
+                    let line = r.line.map_or_else(String::new, |n| format!(", line {n}"));
+                    let _ = writeln!(out, "  {severity}{line}: {}", r.message);
+                }
+            }
+            Found::Ibis { ibis } => {
+                let _ = writeln!(out, "{file}: IBIS {}", ibis.version);
+                for c in &ibis.components {
+                    let _ = writeln!(out, "  {}: {} pins", c.name, c.pins.len());
+                    for p in &c.pins {
+                        let kinds: Vec<&str> = ibis.buffers(p).map(|m| m.kind.as_str()).collect();
+                        let kinds = match kinds.as_slice() {
+                            [] => String::new(),
+                            kinds => format!(" ({})", kinds.join(", ")),
+                        };
+                        let _ = writeln!(out, "    {} {}: {}{kinds}", p.number, p.name, p.model);
+                    }
+                }
+            }
+            Found::Failed { .. } => {}
+        }
+        out
     }
-    let mut out = format!("{path}: {:?}\n", report.dialect);
-    for m in &report.models {
-        let kind = match &m.kind {
-            ModelKind::Subcircuit => "SUBCKT",
-            ModelKind::Model(kind) => kind,
-        };
-        let _ = writeln!(out, "  {} ({kind}): {}", m.name, m.nodes.join(" "));
-    }
-    for r in &report.remarks {
-        let _ = writeln!(out, "  {:?}, line {}: {}", r.severity, r.line, r.message);
-    }
-    Ok(out)
 }
 
 /// A spec with the text of its model, and the files both came from.
@@ -160,7 +263,12 @@ fn read_spec(path: &Path, inputs: &mut BTreeSet<PathBuf>) -> Result<SymbolSpec, 
         inputs.extend(file.canonicalize());
         if s.text.trim().is_empty() {
             let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-            s.take_in(&bytes)
+            let mut open = |name: &str| {
+                let included = beside(&file, name);
+                inputs.extend(included.canonicalize());
+                std::fs::read(included).ok()
+            };
+            s.take_in(&bytes, &mut open)
                 .map_err(|e| format!("{}: {e}", file.display()))?;
         }
     }
@@ -226,17 +334,18 @@ impl ModelFiles {
 /// Draws symbols and adds them to a KiCad and an Altium library.
 fn run_symbol(args: &[String]) -> Result<(), Stop> {
     let mut paths = Vec::new();
-    let (mut kicad, mut altium) = (None, None);
+    let (mut kicad, mut altium, mut project) = (None, None, None);
     let mut replace = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut file = || {
             let file = it.next().map(PathBuf::from);
-            file.ok_or_else(|| Stop::Usage(format!("{a} needs a file")))
+            file.ok_or_else(|| Stop::Usage(format!("{a} needs a path")))
         };
         match a.as_str() {
             "--kicad" => kicad = Some(file()?),
             "--altium" => altium = Some(file()?),
+            "--project" => project = Some(file()?),
             "--replace" => replace = true,
             p if !p.starts_with("--") => paths.push(PathBuf::from(p)),
             other => return Err(Stop::Usage(format!("unknown option {other}"))),
@@ -277,7 +386,7 @@ fn run_symbol(args: &[String]) -> Result<(), Stop> {
         let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
         let mut drawn = symbol::build(spec).map_err(|e| failed(&e))?;
         for w in &drawn.warnings {
-            eprintln!("schtool: {}: {w}", path.display());
+            eprintln!("schtool: {}: {}", path.display(), w.message);
         }
         let name = drawn.symbol.lib_id.clone();
         if let Some(m) = &mut drawn.symbol.simulation
@@ -286,29 +395,24 @@ fn run_symbol(args: &[String]) -> Result<(), Stop> {
             m.file = models.add(&name, m, &libraries).map_err(|e| failed(&e))?;
             // KiCad finds the model by its path from the project, Altium by its name.
             if let Some(lib) = &kicad {
-                m.file = lib.with_file_name(&m.file).display().to_string();
+                m.file = from_project(project.as_deref(), &lib.with_file_name(&m.file))
+                    .map_err(|e| failed(&e))?;
             }
         }
         if let Some(lib) = &kicad {
-            use kicad_tools::library::put_symbol_with_report;
-            let written = put_symbol_with_report(kicad_text.as_deref(), &drawn.symbol, replace)
+            use kicad_tools::library::put_symbol;
+            let written = put_symbol(kicad_text.as_deref(), &drawn.symbol, replace)
                 .map_err(|e| format!("{}: {e}", lib.display()))?;
-            for lost in &written.left_out {
-                eprintln!("schtool: KiCad: not in the library: {lost}");
+            for d in &written.diagnostics {
+                eprintln!("schtool: KiCad: {}", d.message);
             }
             kicad_text = Some(written.text);
             done.push(format!("{name} added to {}\n", lib.display()));
         }
         if let Some(lib) = &altium {
-            use altium_tools::write;
-            let written = match &altium_bytes {
-                Some(old) => write::add_symbol(old, &drawn.symbol, replace)
-                    .map_err(|e| format!("{}: {e}", lib.display()))?,
-                None => write::schlib(
-                    std::slice::from_ref(&drawn.symbol),
-                    &write::SymbolLibraryOptions::default(),
-                ),
-            };
+            use altium_tools::library::put_symbol;
+            let written = put_symbol(altium_bytes.as_deref(), &drawn.symbol, replace)
+                .map_err(|e| format!("{}: {e}", lib.display()))?;
             for d in &written.diagnostics {
                 eprintln!("schtool: Altium: {}", d.message);
             }
@@ -341,6 +445,28 @@ fn run_symbol(args: &[String]) -> Result<(), Stop> {
         save(lib, bytes)?;
     }
     print(&done.concat())
+}
+
+/// The path of a model file as KiCad looks for it: from the folder of the project, with `/`.
+fn from_project(project: Option<&Path>, model: &Path) -> Result<String, String> {
+    let whole = |path: &Path| std::path::absolute(path).map_err(|e| e.to_string());
+    let model = whole(model)?;
+    let is_project = |folder: &&Path| {
+        let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
+        let mut names = files.map(|f| f.path());
+        names.any(|p| p.extension().is_some_and(|e| e == "kicad_pro"))
+    };
+    let project = match project {
+        Some(project) => whole(project)?,
+        None => match model.ancestors().skip(1).find(is_project) {
+            Some(folder) => folder.to_owned(),
+            None => whole(Path::new("."))?,
+        },
+    };
+    Ok(kicad_tools::library::relative_path(
+        &project.to_string_lossy(),
+        &model.to_string_lossy(),
+    ))
 }
 
 /// The file's bytes, or `None` when there is no such file.

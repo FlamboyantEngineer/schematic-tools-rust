@@ -5,12 +5,19 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+documentation = "https://github.com/FlamboyantEngineer/schematic-tools-rust/blob/HEAD/docs/spec.md"
+readme = "../../README.md"
+keywords = ["schematic", "symbol", "spice", "kicad", "altium"]
+categories = ["command-line-utilities", "science"]
 
 [dependencies]
 ecad-model = { workspace = true }
 schematic-tools = { workspace = true }
 kicad-tools = { workspace = true }
 altium-tools = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

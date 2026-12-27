@@ -7,16 +7,24 @@
 //! The dialects of ngspice, PSpice, LTspice and HSPICE read alike down to the element lines;
 //! [`Dialect`] tells which one a file uses.
 //!
-//! [`Library::read`] and [`Library::to_bytes`] keep the encoding of a file; [`decode`] is for
-//! callers that only want its text.
+//! [`Library::read`] and [`Library::to_bytes`] keep the encoding of a file;
+//! [`decode_text`](crate::decode_text) is for callers that only want its text.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::slice::from_ref;
 
+use ecad_model::Diagnostic;
 use serde::{Deserialize, Serialize};
 
-use crate::Error;
+use crate::{Error, codes};
+use include::included;
+
+mod include;
+
+/// What is said of an encrypted file.
+pub(crate) const ENCRYPTED: &str = "the model is encrypted: only the simulator it was made for can \
+    run it. Ask the manufacturer for an unencrypted model, or write a behavioural one";
 
 /// What a model is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,7 +37,7 @@ pub enum ModelKind {
 }
 
 /// A model in a file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Model {
     /// Name.
     pub name: String,
@@ -45,16 +53,16 @@ pub struct Model {
     /// First and last line, from 1.
     pub lines: (usize, usize),
     /// The subcircuit it is inside of.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
     /// Models, subcircuits it uses that the file does not have. Those of the models inside are
     /// here too, through [`MAX_NESTING`] levels and always in the outermost.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<String>,
 }
 
 /// The SPICE dialect of a file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Dialect {
     /// Common to all.
@@ -67,43 +75,25 @@ pub enum Dialect {
     Hspice,
 }
 
-/// How much a remark matters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Severity {
-    /// The model may give other results in one of the tools.
-    Warning,
-    /// The model does not simulate.
-    Error,
-}
-
-/// Something to know about a file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Remark {
-    /// Severity.
-    pub severity: Severity,
-    /// Line, from 1; 0 for the whole file.
-    pub line: usize,
-    /// What and why.
-    pub message: String,
-}
-
 /// What a file has, for listing it or for looking at one of its models. [`Library::report`] makes it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     /// The dialect.
     pub dialect: Dialect,
     /// The models that a symbol can use, in file order, or the one asked for.
     pub models: Vec<Model>,
-    /// What keeps them from simulating, and what the simulators read differently.
-    pub remarks: Vec<Remark>,
+    /// What keeps them from simulating, and what the simulators read differently. An
+    /// [error](ecad_model::Severity::Error) keeps a model from simulating; with a warning it may
+    /// give other results in one of the tools. The codes are those of [`codes`] that start with
+    /// `spice.`, and the lines are those of `text` when a model was asked for.
+    pub remarks: Vec<Diagnostic>,
     /// The text of the one asked for, with everything it needs.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
 }
 
 /// How a model file is encoded. Its code is ASCII, but values (`10µ`) and comments may not be.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Encoding {
     /// UTF-8, with or without a byte-order mark.
@@ -124,9 +114,6 @@ const WINDOWS_1252: [char; 32] = [
     '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
 ];
 
-/// The byte-order mark as a character.
-const MARK: char = '\u{feff}';
-
 impl Encoding {
     /// The encoding of a file. UTF-16 is known by its mark, or by two leading ASCII characters.
     pub fn of(bytes: &[u8]) -> Self {
@@ -143,7 +130,7 @@ impl Encoding {
     }
 
     /// The text of a file, its encoding, and with the byte-order mark if there is one.
-    fn read(bytes: &[u8]) -> (String, Self) {
+    pub(crate) fn read(bytes: &[u8]) -> (String, Self) {
         let this = Self::of(bytes);
         let text = match this {
             Self::Utf8 => std::str::from_utf8(bytes).ok().map(str::to_owned),
@@ -198,16 +185,6 @@ fn utf16(bytes: &[u8], little: bool) -> Option<String> {
     };
     let text = char::decode_utf16(units.iter().map(unit)).collect::<Result<_, _>>();
     text.ok().filter(|_| rest.is_empty())
-}
-
-/// The text of a model file in any [`Encoding`], without a byte-order mark. No byte is lost:
-/// what is neither UTF-8 nor UTF-16 is taken for Windows-1252.
-pub fn decode(bytes: &[u8]) -> String {
-    let (text, _) = Encoding::read(bytes);
-    match text.strip_prefix(MARK) {
-        Some(rest) => rest.to_owned(),
-        None => text,
-    }
 }
 
 /// Through how many levels of nested subcircuits a missing name is passed up, besides to the
@@ -475,8 +452,8 @@ fn named_after(rest: &str) -> bool {
 fn line_ranges(text: &str) -> Vec<Range<usize>> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
-    let mut start = if text.starts_with(MARK) {
-        MARK.len_utf8()
+    let mut start = if text.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
     } else {
         0
     };
@@ -592,20 +569,11 @@ impl Library {
             .find(|m| m.parent.is_none() && m.name.eq_ignore_ascii_case(name))
     }
 
-    /// Files it includes: `.include`, and `.lib` with a file name.
+    /// Files it includes: `.include`, and `.lib` with a file name. [`Self::read_with`] reads them too.
     pub fn includes(&self) -> Vec<String> {
-        self.lines
-            .iter()
-            .filter(|l| {
-                let head = l.head();
-                head.starts_with(".inc") || head == ".lib" && l.words().len() > 1
-            })
-            .filter_map(|l| {
-                let word = *l.words().get(1)?;
-                let path = word.trim_matches(['"', '\'']);
-                // `.lib tt` opens a section of this file.
-                (!is_section(word)).then(|| path.to_owned())
-            })
+        let words = self.lines.iter().map(Line::words);
+        words
+            .filter_map(|words| Some(included(&words)?.0.to_owned()))
             .collect()
     }
 
@@ -826,31 +794,37 @@ impl Library {
                 }
                 continue;
             }
-            let Some(used) = used_model(&words, &|n| names.has(n)) else {
-                continue;
-            };
-            let model = names.find(&used, open.last().copied(), line.section);
-            let start = offset(&line.text, used.name);
-            uses.push(Use {
-                line: at,
-                at: start..start + used.name.len(),
-                model,
-            });
-            let surely = match used.certain {
-                Certain::Yes => true,
-                Certain::UnlessParameter => !params.contains(&used.name.to_ascii_lowercase()),
-                Certain::No => false,
-            };
-            if model.is_some() || !surely {
-                continue;
-            }
-            // A `.model` names its own base; its subcircuits have the name too.
-            let inner = open.iter().skip(1).rev().take(MAX_NESTING).rev();
-            for id in open.first().into_iter().chain(inner).chain(&line.model) {
-                // Not one without an end: its lines are not known.
-                let within = line.span.1 < self.models[*id].lines.1;
-                if within && told.insert((*id, used.name.to_owned())) {
-                    missing.push((*id, used.name.to_owned()));
+            for used in used_models(&words, &|n| names.has(n)) {
+                let model = names.find(&used, open.last().copied(), line.section);
+                if used.certain == Certain::IfOfItsKind
+                    && !model.is_some_and(|m| {
+                        (self.models[m].kind == ModelKind::Subcircuit) == used.subcircuit
+                    })
+                {
+                    continue;
+                }
+                let start = offset(&line.text, used.name);
+                uses.push(Use {
+                    line: at,
+                    at: start..start + used.name.len(),
+                    model,
+                });
+                let surely = match used.certain {
+                    Certain::Yes => true,
+                    Certain::UnlessParameter => !params.contains(&used.name.to_ascii_lowercase()),
+                    Certain::No | Certain::IfOfItsKind => false,
+                };
+                if model.is_some() || !surely {
+                    continue;
+                }
+                // A `.model` names its own base; its subcircuits have the name too.
+                let inner = open.iter().skip(1).rev().take(MAX_NESTING).rev();
+                for id in open.first().into_iter().chain(inner).chain(&line.model) {
+                    // Not one without an end: its lines are not known.
+                    let within = line.span.1 < self.models[*id].lines.1;
+                    if within && told.insert((*id, used.name.to_owned())) {
+                        missing.push((*id, used.name.to_owned()));
+                    }
                 }
             }
         }
@@ -939,7 +913,7 @@ impl Library {
     pub fn extract(&self, name: &str) -> Result<String, Error> {
         let model = self.place(name)?;
         if let Some(error) = self.encryption_error() {
-            return Err(Error::Invalid(error.message));
+            return Err(error);
         }
         self.one_section(model)?;
         let mut wanted = vec![model];
@@ -1012,7 +986,7 @@ impl Library {
         Ok(out)
     }
 
-    /// The file's own `.param`, `.func`, `.global` and `.options` lines, not those of a
+    /// The file's own `.param`, `.func`, `.global` and `.option` lines, not those of a
     /// subcircuit.
     fn shared(&self) -> Vec<&Line> {
         let mut subcircuits = self
@@ -1029,7 +1003,10 @@ impl Library {
                     inside = inside.max(m.lines.1);
                 }
                 let head = l.head();
-                at > inside && matches!(head.as_str(), ".param" | ".func" | ".global" | ".options")
+                at > inside
+                    && (is_param(&head)
+                        || head.starts_with(".opt")
+                        || matches!(head.as_str(), ".func" | ".global"))
             })
             .collect()
     }
@@ -1088,18 +1065,11 @@ impl Library {
     }
 
     fn unknown(&self, name: &str) -> Error {
-        let names: Vec<&str> = self
-            .models
-            .iter()
-            .filter(|m| m.parent.is_none())
-            .map(|m| m.name.as_str())
-            .take(40)
-            .collect();
-        Error::Invalid(if names.is_empty() {
-            "the file has no .subckt or .model".to_owned()
-        } else {
-            format!("the file has no model {name}; it has {}", names.join(", "))
-        })
+        let known = self.models.iter().filter(|m| m.parent.is_none());
+        Error::UnknownModel {
+            name: name.to_owned(),
+            known: known.map(|m| m.name.clone()).collect(),
+        }
     }
 
     /// Changes a parameter of model `name`, or adds it, and leaves everything else as it is.
@@ -1263,6 +1233,14 @@ impl Library {
         let mut places = places.ok_or_else(|| self.damaged(id))?;
         places.sort_unstable_by_key(|p| p.start);
         let after = self.reread(&self.with(&places, new))?;
+        // A digital interface has the names of its converters as values.
+        let quotes = ['"', '\''];
+        let same_param = |(a, b): (&(String, String), &(String, String))| {
+            let renamed = a.1.starts_with(quotes)
+                && a.1.trim_matches(quotes).eq_ignore_ascii_case(name)
+                && b.1.trim_matches(quotes) == new;
+            a.0 == b.0 && (a.1 == b.1 || renamed)
+        };
         let targets = |l: &Self| -> Vec<Option<usize>> { l.uses.iter().map(|u| u.model).collect() };
         let same = after.models.len() == self.models.len()
             && self
@@ -1272,7 +1250,9 @@ impl Library {
                 .enumerate()
                 .all(|(i, (a, b))| {
                     let name = if models.contains(&i) { new } else { &a.name };
-                    b.name == name && a.kind == b.kind && a.nodes == b.nodes && a.params == b.params
+                    let params = a.params.len() == b.params.len()
+                        && a.params.iter().zip(&b.params).all(same_param);
+                    b.name == name && a.kind == b.kind && a.nodes == b.nodes && params
                 })
             && targets(self) == targets(&after);
         if !same {
@@ -1327,9 +1307,8 @@ impl Library {
     /// # Errors
     /// When the file is encrypted, or as [`Self::extract`].
     pub fn report(&self, model: Option<&str>) -> Result<Report, Error> {
-        if let Some(remark) = self.encryption_error() {
-            let (line, message) = (remark.line, remark.message);
-            return Err(Error::Invalid(format!("line {line}: {message}")));
+        if let Some(error) = self.encryption_error() {
+            return Err(error);
         }
         let (part, text) = match model {
             Some(name) => {
@@ -1343,10 +1322,14 @@ impl Library {
             Some(name) => m.parent.is_none() && m.name.eq_ignore_ascii_case(name),
             None => m.parent.is_none(),
         });
+        let mut remarks = from.check();
+        if part.is_some() {
+            remarks.extend(self.left_out());
+        }
         Ok(Report {
             dialect: from.dialect(),
             models: models.cloned().collect(),
-            remarks: from.check(),
+            remarks,
             text,
         })
     }
@@ -1381,37 +1364,53 @@ impl Library {
         found
     }
 
-    /// The first encryption marker, if any. Check before using a model or printing its text.
-    pub fn encryption_error(&self) -> Option<Remark> {
+    /// [`Error::Encrypted`] with the first encryption marker, if there is one. Check before using a
+    /// model or printing its text.
+    pub fn encryption_error(&self) -> Option<Error> {
         let i = (0..self.ranges.len()).find(|i| {
             let line = self.raw(*i).to_ascii_lowercase();
             line.contains("$cdnencstart")
                 || line.contains("ltspice encrypted")
                 || line.trim_start().starts_with(".prot")
         })?;
-        Some(Remark {
-            severity: Severity::Error,
-            line: i + 1,
-            message:
-                "the model is encrypted: only the simulator it was made for can run it. Ask the \
-                 manufacturer for an unencrypted model, or write a behavioural one"
-                    .to_owned(),
-        })
+        Some(Error::Encrypted { line: i + 1 })
+    }
+
+    /// The lines of the file that a model taken out goes without although they can change its
+    /// results: a temperature, and files that it includes.
+    pub(crate) fn left_out(&self) -> Vec<Diagnostic> {
+        let includes = self.includes().into_iter().map(|path| {
+            let message = format!("the file includes {path}, which was not read and is left out");
+            Diagnostic::warning(codes::SPICE_LEFT_OUT, message).about(path)
+        });
+        let mut inside = 0usize;
+        let mut temperatures = Vec::new();
+        for line in &self.lines {
+            match line.head().as_str() {
+                ".subckt" => inside += 1,
+                ".ends" => inside = inside.saturating_sub(1),
+                ".temp" if inside == 0 => {
+                    let message = format!("the file sets {}, which is left out", line.text);
+                    let note = Diagnostic::warning(codes::SPICE_LEFT_OUT, message);
+                    temperatures.push(note.about(line.text.clone()));
+                }
+                _ => {}
+            }
+        }
+        includes.chain(temperatures).collect()
     }
 
     /// What to know before using the file: syntax errors, models that are missing, and what
     /// KiCad's ngspice or Altium's simulator reads differently.
-    pub fn check(&self) -> Vec<Remark> {
-        if let Some(error) = self.encryption_error() {
-            return vec![error];
+    pub fn check(&self) -> Vec<Diagnostic> {
+        if let Some(Error::Encrypted { line }) = self.encryption_error() {
+            let note = Diagnostic::error(codes::SPICE_ENCRYPTED, ENCRYPTED);
+            return vec![note.on_line(number_of(line))];
         }
         let mut out = Vec::new();
-        let mut say = |severity: Severity, line: usize, message: String| {
-            out.push(Remark {
-                severity,
-                line,
-                message,
-            });
+        let mut say = |note: Diagnostic| out.push(note);
+        let syntax = |line: usize, message: String| {
+            Diagnostic::error(codes::SPICE_SYNTAX, message).on_line(number_of(line))
         };
         let mut open: Vec<(usize, &str)> = Vec::new();
         for line in &self.lines {
@@ -1420,24 +1419,20 @@ impl Library {
             match line.head().as_str() {
                 ".subckt" => match words.get(1) {
                     Some(name) => open.push((at, name)),
-                    None => say(Severity::Error, at, ".subckt has no name".to_owned()),
+                    None => say(syntax(at, ".subckt has no name".to_owned())),
                 },
                 ".ends" => {
                     let name = words.get(1);
                     match (open.pop(), name) {
-                        (None, _) => say(Severity::Error, at, ".ends without .subckt".to_owned()),
+                        (None, _) => say(syntax(at, ".ends without .subckt".to_owned())),
                         (Some((_, a)), Some(b)) if !a.eq_ignore_ascii_case(b) => {
-                            say(Severity::Error, at, format!(".ends {b} closes .subckt {a}"));
+                            say(syntax(at, format!(".ends {b} closes .subckt {a}")));
                         }
                         _ => {}
                     }
                 }
                 ".model" if words.len() < 3 => {
-                    say(
-                        Severity::Error,
-                        at,
-                        ".model needs a name and a type".to_owned(),
-                    );
+                    say(syntax(at, ".model needs a name and a type".to_owned()));
                 }
                 _ => {}
             }
@@ -1453,21 +1448,19 @@ impl Library {
             }
             if braces != 0 || parens != 0 {
                 let what = if braces == 0 { "parentheses" } else { "braces" };
-                say(Severity::Error, at, format!("the {what} do not match"));
+                say(syntax(at, format!("the {what} do not match")));
             }
         }
         for (at, name) in open {
-            say(Severity::Error, at, format!(".subckt {name} has no .ends"));
+            say(syntax(at, format!(".subckt {name} has no .ends")));
         }
         let mut names = BTreeSet::new();
         for m in &self.models {
             let key = (m.parent.clone(), m.name.to_ascii_lowercase());
             if !names.insert(key) {
-                say(
-                    Severity::Error,
-                    m.lines.0,
-                    format!("{} is defined twice", m.name),
-                );
+                let message = format!("{} is defined twice", m.name);
+                let note = Diagnostic::error(codes::SPICE_DEFINED_TWICE, message);
+                say(note.on_line(number_of(m.lines.0)).about(m.name.clone()));
             }
             let mut nodes = BTreeSet::new();
             if let Some(n) = m
@@ -1475,29 +1468,27 @@ impl Library {
                 .iter()
                 .find(|n| !nodes.insert(n.to_ascii_lowercase()))
             {
-                say(
-                    Severity::Error,
-                    m.lines.0,
-                    format!("{} has two nodes {n}", m.name),
-                );
+                let message = format!("{} has two nodes {n}", m.name);
+                let note = Diagnostic::error(codes::SPICE_NODES, message);
+                say(note.on_line(number_of(m.lines.0)).about(m.name.clone()));
             }
             // Those of the models inside are the parent's too.
             if m.parent.is_none() && !m.missing.is_empty() {
-                say(
-                    Severity::Error,
-                    m.lines.0,
-                    format!(
-                        "{} uses {}, which the file does not have",
-                        m.name,
-                        m.missing.join(", ")
-                    ),
+                let message = format!(
+                    "{} uses {}, which the file does not have",
+                    m.name,
+                    m.missing.join(", ")
                 );
+                let mut note = Diagnostic::error(codes::SPICE_MISSING, message);
+                note.items.clone_from(&m.missing);
+                say(note.on_line(number_of(m.lines.0)));
             }
         }
         self.instances(&mut say);
         let mut micro = self.lines.iter().filter_map(|l| Some((l, micro(&l.text)?)));
         if let Some((line, value)) = micro.next() {
-            let more = match micro.count() {
+            let others = micro.count();
+            let more = match others {
                 0 => String::new(),
                 n => format!(", and so in {n} more lines"),
             };
@@ -1506,32 +1497,24 @@ impl Library {
             } else {
                 "has the character µ, which a simulator may not know and leave out: write u"
             };
-            say(
-                Severity::Warning,
-                line.span.0 + 1,
-                format!("{value} {what}{more}"),
-            );
+            let note = Diagnostic::warning(codes::SPICE_MICRO, format!("{value} {what}{more}"));
+            let note = note.on_line(number_of(line.span.0 + 1)).about(value);
+            say(note.times(number_of(others + 1)));
         }
         for path in self.includes() {
-            say(
-                Severity::Error,
-                0,
-                format!("it includes {path}: put that file's models into this one"),
-            );
+            let message = format!("it includes {path}: put that file's models into this one");
+            say(Diagnostic::error(codes::SPICE_INCLUDE, message).about(path));
         }
         match self.dialect() {
-            Dialect::Ltspice => say(
-                Severity::Warning,
-                0,
+            Dialect::Ltspice => say(Diagnostic::warning(
+                codes::SPICE_LTSPICE,
                 "LTspice syntax: its own A devices and element parameters may fail in KiCad and \
-                 Altium"
-                    .to_owned(),
-            ),
-            Dialect::Hspice => say(
-                Severity::Warning,
-                0,
-                "HSPICE library sections: take out the section you need".to_owned(),
-            ),
+                 Altium",
+            )),
+            Dialect::Hspice => say(Diagnostic::warning(
+                codes::SPICE_SECTIONS,
+                "HSPICE library sections: take out the section you need",
+            )),
             // KiCad's default mode and Altium both read PSpice.
             Dialect::Pspice | Dialect::Generic => {}
         }
@@ -1539,7 +1522,7 @@ impl Library {
     }
 
     /// Subcircuit instances with another number of nodes than the subcircuit.
-    fn instances(&self, say: &mut impl FnMut(Severity, usize, String)) {
+    fn instances(&self, say: &mut impl FnMut(Diagnostic)) {
         for used in &self.uses {
             let line = &self.lines[used.line];
             let Some(id) = used.model.filter(|_| line.head().starts_with('x')) else {
@@ -1562,18 +1545,24 @@ impl Library {
                     0 => String::new(),
                     n => format!(", and {n} optional ones"),
                 };
-                say(
-                    Severity::Error,
-                    line.span.0 + 1,
-                    format!(
-                        "{} connects {nodes} nodes, but {of} has {}{has}",
-                        bare[0],
-                        sub.nodes.len()
-                    ),
+                let message = format!(
+                    "{} connects {nodes} nodes, but {of} has {}{has}",
+                    bare[0],
+                    sub.nodes.len()
                 );
+                let note = Diagnostic::error(codes::SPICE_NODES, message);
+                say(note
+                    .on_line(number_of(line.span.0 + 1))
+                    .about(bare[0])
+                    .about(of));
             }
         }
     }
+}
+
+/// A line or a count as a diagnostic has it.
+fn number_of(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 /// The models of a file by name, as its lines see them one after the other.
@@ -1682,6 +1671,9 @@ enum Certain {
     /// `R1 a b RX` may have its value from a parameter.
     UnlessParameter,
     No,
+    /// Any word at its place can be something else: it counts only when the file has a model of
+    /// the kind that the line asks for.
+    IfOfItsKind,
 }
 
 /// The model that a line names.
@@ -1698,7 +1690,44 @@ fn bare_words<'a>(words: &[&'a str]) -> Vec<&'a str> {
     bare.filter(|w| !w.ends_with(':')).collect()
 }
 
-/// The word of a line that names a model. `known` tells whether the file has a model of a name.
+/// The words of a line that name models. `known` tells whether the file has a model of a name.
+fn used_models<'a>(words: &[&'a str], known: &dyn Fn(&str) -> bool) -> Vec<Used<'a>> {
+    let head = words.first().map_or("", |w| *w);
+    let kind = words.get(2).map_or("", |w| *w);
+    let interface = head.eq_ignore_ascii_case(".model") && kind.eq_ignore_ascii_case("uio");
+    let one = used_model(words, known);
+    let listed = |name: &'a str| Used {
+        name,
+        subcircuit: interface,
+        certain: Certain::IfOfItsKind,
+    };
+    let letter = head.chars().next().map(|c| c.to_ascii_lowercase());
+    let more: Vec<&str> = if interface {
+        // PSpice's digital interfaces name their converters: `AtoD1="AtoD_LS"`.
+        let values = words[3..].iter().filter(|w| w.starts_with(['"', '\'']));
+        values.map(|w| w.trim_matches(['"', '\''])).collect()
+    } else if one.is_none() && matches!(letter, Some('u' | 'n' | 'o' | 'p' | 'y' | 't')) {
+        // Digital devices of PSpice and lines of ngspice: a varying number of nodes, then the
+        // models. `DGTLNET=net MODEL` has one more behind the parameter.
+        let nets = words
+            .windows(4)
+            .filter(|w| w[0].eq_ignore_ascii_case("dgtlnet"));
+        let behind = nets.filter(|w| w[1] == "=").map(|w| w[3]);
+        let bare = bare_words(words);
+        bare.get(2..)
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .chain(behind)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let more = more.into_iter().filter(|w| known(w)).map(listed);
+    one.into_iter().chain(more).collect()
+}
+
+/// The one word of a line that names a model. `known` tells whether the file has a model of a name.
 fn used_model<'a>(words: &[&'a str], known: &dyn Fn(&str) -> bool) -> Option<Used<'a>> {
     let yes = |name| Used {
         name,
@@ -1794,7 +1823,7 @@ fn is_section(word: &str) -> bool {
 }
 
 fn is_param(head: &str) -> bool {
-    head == ".param"
+    matches!(head, ".param" | ".params")
 }
 
 /// The parameters or the function a `.param` or `.func` line defines, in lower case.

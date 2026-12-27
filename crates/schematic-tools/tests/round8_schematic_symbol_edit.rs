@@ -86,7 +86,7 @@ fn only_the_shown_pin_of_a_supply_is_a_power_pin() {
     }]);
     let (after, warnings) = apply(&s, &e).unwrap();
     assert_eq!(pin(&after, "9").electrical, PinElectrical::Passive);
-    assert!(warnings[0].contains("net PGND"), "{warnings:?}");
+    assert!(warnings[0].message.contains("net PGND"), "{warnings:?}");
 }
 
 #[test]
@@ -110,9 +110,11 @@ fn a_moved_pin_names_the_hidden_ones_it_leaves() {
     };
     let hidden = |e: Vec<PinEdit>| {
         let (_, warnings) = apply(&made(SUPPLY), &pins(e)).unwrap();
-        warnings.into_iter().find(|w| w.contains("hidden pin"))
+        warnings
+            .into_iter()
+            .find(|w| w.message.contains("hidden pin"))
     };
-    assert!(hidden(vec![up("4")]).is_some_and(|w| w.contains("9, 10 stays")));
+    assert!(hidden(vec![up("4")]).is_some_and(|w| w.message.contains("9, 10 stays")));
     assert_eq!(hidden(["4", "9", "10"].map(up).into()), None);
 }
 
@@ -297,7 +299,7 @@ fn all_pins_of_one_number_change() {
     for p in &after.pins {
         assert_eq!((&*p.number, p.electrical), ("5", PinElectrical::Input));
     }
-    assert!(warnings[0].contains("2 pins have"), "{warnings:?}");
+    assert!(warnings[0].message.contains("2 pins have"), "{warnings:?}");
     // Another pin does not get that number.
     let e = apply(&s, &add(&["1"])).unwrap_err().to_string();
     assert!(e.contains("used twice"), "{e}");

@@ -3,8 +3,10 @@
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
+use ecad_model::Severity;
+use schematic_tools::decode_text;
 use schematic_tools::simulation::Simulation;
-use schematic_tools::spice::{Encoding, Library, MAX_NESTING, Severity, decode};
+use schematic_tools::spice::{Encoding, Library, MAX_NESTING};
 use schematic_tools::symbol::SymbolSpec;
 
 fn lib(text: &str) -> Library {
@@ -276,12 +278,15 @@ fn bytes_of_any_encoding_stay() {
         l.rename("DX", "DY").unwrap();
         let after = l.to_bytes().unwrap();
         assert_eq!(after.len(), bytes.len());
-        assert_eq!(decode(&after), text[3..].replace("DX", "DY"));
+        assert_eq!(decode_text(&after), text[3..].replace("DX", "DY"));
     }
     assert!(Library::read(b"\xff\xfe\x00\x00\x00\x00").is_err());
     let all: Vec<u8> = (0..=255).collect();
     assert_eq!(Encoding::of(&all), Encoding::Windows1252);
-    assert_eq!(Encoding::Windows1252.encode(&decode(&all)).unwrap(), all);
+    assert_eq!(
+        Encoding::Windows1252.encode(&decode_text(&all)).unwrap(),
+        all
+    );
 }
 
 #[test]
@@ -290,7 +295,7 @@ fn a_micro_sign_in_a_value_is_remarked_on() {
     let remarks = l.check();
     assert_eq!(remarks.len(), 1, "{remarks:?}");
     let first = &remarks[0];
-    assert_eq!((first.severity, first.line), (Severity::Warning, 3));
+    assert_eq!((first.severity, first.line), (Severity::Warning, Some(3)));
     assert!(first.message.starts_with("10µ has"), "{first:?}");
 }
 

@@ -14,7 +14,11 @@ impl File {
     fn both(s: &SchSymbol) -> [Self; 2] {
         let options = altium_tools::write::SymbolLibraryOptions::default();
         [
-            Self::Kicad(kicad_tools::library::put_symbol(None, s, false).unwrap()),
+            Self::Kicad(
+                kicad_tools::library::put_symbol(None, s, false)
+                    .unwrap()
+                    .text,
+            ),
             Self::Altium(altium_tools::write::schlib(std::slice::from_ref(s), &options).bytes),
         ]
     }
@@ -37,11 +41,13 @@ impl File {
     fn with(&self, before: &SchSymbol, after: &SchSymbol) -> Self {
         let name = &before.lib_id;
         match self {
-            Self::Kicad(text) => {
-                Self::Kicad(kicad_tools::library::update_symbol(text, name, after).unwrap())
-            }
+            Self::Kicad(text) => Self::Kicad(
+                kicad_tools::library::update_symbol(text, name, after)
+                    .unwrap()
+                    .text,
+            ),
             Self::Altium(bytes) => {
-                let new = altium_tools::write::update_symbol(bytes, name, after);
+                let new = altium_tools::library::update_symbol(bytes, name, after);
                 Self::Altium(new.unwrap().bytes)
             }
         }
@@ -64,6 +70,12 @@ fn field(key: &str, value: Option<&str>) -> SymbolEdit {
         fields: [(key.to_owned(), value.map(str::to_owned))].into(),
         ..SymbolEdit::default()
     }
+}
+
+/// The changes as lines for people.
+fn lines(before: &SchSymbol, after: &SchSymbol) -> Vec<String> {
+    let changes = changes(before, after);
+    changes.iter().map(ToString::to_string).collect()
 }
 
 #[test]
@@ -104,7 +116,7 @@ fn the_own_fields_can_be_edited_by_name() {
         let (after, warnings) = apply(&before, &field(value, Some("V2"))).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(after.value, "V2");
-        assert_eq!(changes(&before, &after), ["Value: X is now V2"]);
+        assert_eq!(lines(&before, &after), ["Value: X is now V2"]);
         assert_eq!(file.with(&before, &after).read().value, "V2");
         let saved = file.saved(&field(reference, Some("Q")));
         assert_eq!(saved.designator.trim_end_matches('?'), "Q");
@@ -123,8 +135,11 @@ fn the_own_fields_can_be_edited_by_name() {
     // In Altium, `Value` is a parameter beside the comment.
     let before = altium.read();
     let (after, warnings) = apply(&before, &field("Value", Some("10k"))).unwrap();
-    assert!(warnings[0].contains("own is Comment"), "{warnings:?}");
-    assert_eq!(changes(&before, &after), ["Value: 10k"]);
+    assert!(
+        warnings[0].message.contains("own is Comment"),
+        "{warnings:?}"
+    );
+    assert_eq!(lines(&before, &after), ["Value: 10k"]);
     let saved = altium.with(&before, &after).read();
     assert_eq!((&*saved.value, &*saved.properties["Value"]), ("X", "10k"));
 }
@@ -223,7 +238,7 @@ fn a_body_that_units_share_grows_for_all() {
         ..SymbolEdit::default()
     };
     let (after, warnings) = apply(&file.read(), &e).unwrap();
-    assert!(warnings[0].contains("pin 8"), "{warnings:?}");
+    assert!(warnings[0].message.contains("pin 8"), "{warnings:?}");
     let s = file.with(&file.read(), &after).read();
     assert_eq!(s.pins.len(), 6);
     assert_eq!(s.graphics, s.other_units[0].graphics);

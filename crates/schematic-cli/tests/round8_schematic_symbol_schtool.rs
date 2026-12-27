@@ -76,6 +76,28 @@ fn a_model_file_that_is_read_stays() {
 }
 
 #[test]
+fn a_symbol_with_its_own_artwork_goes_into_both_libraries() {
+    let d = Dir::new();
+    d.write(
+        "r.json",
+        include_str!("../../../examples/symbols/resistor.json"),
+    );
+    let (code, _, err) = d.run("symbol r.json --kicad P.kicad_sym --altium P.SchLib");
+    assert_eq!((code, err.as_str()), (0, ""));
+    let kicad = kicad_tools::read_symbol_library("", &d.read("P.kicad_sym")).unwrap();
+    let altium = std::fs::read(d.0.join("P.SchLib")).unwrap();
+    let altium = altium_tools::read_schlib("", &altium).unwrap();
+    for read in [kicad, altium] {
+        let graphics = &read.symbols[0].graphics;
+        assert!(
+            matches!(&graphics[..], [g] if matches!(&g.shape,
+                ecad_model::geometry::Shape::Polyline { points } if points.len() == 8)),
+            "{graphics:?}"
+        );
+    }
+}
+
+#[test]
 fn a_part_does_not_change_the_model_of_another() {
     let d = Dir::new();
     for (name, rs) in [("a", 1), ("b", 2)] {
@@ -268,4 +290,120 @@ fn a_closed_pipe_ends_quietly() {
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "{:?}", out.status);
     assert!(out.stderr.is_empty(), "{:?}", String::from_utf8(out.stderr));
+}
+
+/// Two files, of which `top.lib` includes the other one in a folder below.
+fn vendor_files(d: &Dir) {
+    let core = d.0.join("sub");
+    std::fs::create_dir(&core).unwrap();
+    std::fs::write(core.join("core.lib"), ".model DX D(IS=1f)\n").unwrap();
+    d.write(
+        "top.lib",
+        ".include sub\\core.lib\n.subckt W A K\nD1 A K DX\n.ends\n",
+    );
+}
+
+#[test]
+fn files_that_a_model_file_includes_are_read_from_its_folder() {
+    let d = Dir::new();
+    vendor_files(&d);
+    let (code, out, err) = d.run("models top.lib --extract W --strict");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains(".model DX D(IS=1f)"), "{out}");
+    d.part("Pa", "model = 'W'\nfile = 'top.lib'");
+    let (code, _, err) = d.run("symbol Pa.toml --kicad P.kicad_sym");
+    assert_eq!(code, 0, "{err}");
+    assert!(d.read("W.ckt").contains(".model DX"));
+}
+
+#[test]
+fn models_are_listed_as_data() {
+    let d = Dir::new();
+    d.write("good.lib", ".model DX D(IS=1f)\n");
+    d.write("bad.lib", ".subckt W A K\nX1 A K NONE\n.ends\n");
+    d.write(
+        "part.ibs",
+        "[IBIS Ver] 4.2\n[Component] MCU\n[Pin] signal_name model_name\n1 PA0 m33\n[Model] m33\n\
+         Model_type I/O\n[End]\n",
+    );
+    let (code, out, _) = d.run("models part.ibs good.lib");
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("MCU: 1 pins") && out.contains("1 PA0: m33 (I/O)"),
+        "{out}"
+    );
+    assert!(out.contains("DX (D): A K"), "{out}");
+
+    let (code, out, _) = d.run("models good.lib bad.lib part.ibs none.lib --json");
+    assert_eq!(code, 1);
+    let all: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(all[0]["file"], "good.lib");
+    assert_eq!(all[0]["format"], "spice");
+    assert_eq!(all[0]["report"]["models"][0]["name"], "DX");
+    assert_eq!(all[1]["report"]["remarks"][0]["severity"], "error");
+    assert_eq!(
+        all[1]["report"]["remarks"][0]["code"],
+        "spice.model.missing"
+    );
+    assert_eq!(all[2]["format"], "ibis");
+    assert_eq!(all[2]["ibis"]["components"][0]["pins"][0]["name"], "PA0");
+    assert!(
+        all[3]["error"].is_string() && all[3].get("format").is_none(),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_model_that_does_not_simulate_fails_a_strict_run() {
+    let d = Dir::new();
+    d.write("bad.lib", ".subckt W A K\nX1 A K NONE\n.ends\n");
+    d.write("odd.lib", ".subckt W A K\nC1 A K 10µ\n.ends\n");
+    let (code, out, _) = d.run("models bad.lib");
+    assert_eq!(code, 0);
+    assert!(out.contains("error, line 1: W uses NONE"), "{out}");
+    let (code, _, err) = d.run("models bad.lib --strict");
+    assert!(code == 1 && err.contains("do not simulate"), "{err}");
+    let (code, out, _) = d.run("models odd.lib --strict");
+    assert!(code == 0 && out.contains("warning, line 2"), "{out}");
+}
+
+#[test]
+fn a_symbol_names_its_model_from_the_project() {
+    let d = Dir::new();
+    let stored = |library: &str| {
+        let text = d.read(library);
+        let key = "\"Sim.Library\" \"";
+        let from = text.find(key).unwrap() + key.len();
+        text[from..].split('"').next().unwrap().to_owned()
+    };
+    for folder in ["demo", "demo/lib", "scripts"] {
+        std::fs::create_dir(d.0.join(folder)).unwrap();
+    }
+    d.write("demo/demo.kicad_pro", "{}");
+    d.part("a", "model = 'DX'\ntext = '.model DX D(IS=1f)'");
+    let whole = d.0.join("demo/lib/A.kicad_sym").display().to_string();
+    let runs = [
+        (format!("symbol a.toml --kicad {whole}"), "lib/DX.mdl"),
+        (
+            "symbol a.toml --kicad demo/lib/A.kicad_sym --replace".to_owned(),
+            "lib/DX.mdl",
+        ),
+        (
+            "symbol a.toml --kicad scripts/../demo/lib/A.kicad_sym --replace".to_owned(),
+            "lib/DX.mdl",
+        ),
+        (
+            "symbol a.toml --kicad demo/lib/A.kicad_sym --project scripts --replace".to_owned(),
+            "../demo/lib/DX.mdl",
+        ),
+    ];
+    for (run, expected) in &runs {
+        let (code, _, err) = d.run(run);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(stored("demo/lib/A.kicad_sym"), *expected, "{run}");
+    }
+    // Without a project, from the current folder.
+    let (code, _, err) = d.run("symbol a.toml --kicad scripts/B.kicad_sym");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(stored("scripts/B.kicad_sym"), "scripts/DX.mdl");
 }

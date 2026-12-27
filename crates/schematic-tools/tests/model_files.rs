@@ -1,7 +1,12 @@
 //! Model files: which they are, what they have, and taking one model out.
 
+use ecad_model::schematic::SimModel;
+use ecad_model::{Diagnostic, Severity};
+use schematic_tools::codes;
+use schematic_tools::ibis::Ibis;
+use schematic_tools::model_file::ModelFile;
 use schematic_tools::simulation::{Simulation, is_model_file};
-use schematic_tools::spice::{Dialect, Library, Remark, Severity};
+use schematic_tools::spice::{Dialect, Library, Report};
 use schematic_tools::symbol::SymbolSpec;
 
 const FILE: &str = "* Example parts
@@ -39,7 +44,7 @@ fn a_report_on_one_model_has_its_text_and_only_its_remarks() {
     let broken = format!("{FILE}.subckt BAD A B\nX1 A B NONE\n.ends\n");
     let library = Library::parse(&broken).unwrap();
     let remarks = library.report(None).unwrap().remarks;
-    let missing = |r: &Remark| r.message.starts_with("BAD uses") && r.message.contains("NONE");
+    let missing = |r: &Diagnostic| r.message.starts_with("BAD uses") && r.message.contains("NONE");
     assert!(remarks.iter().any(missing), "{remarks:?}");
     let report = library.report(Some("d1")).unwrap();
     let names: Vec<&str> = report.models.iter().map(|m| m.name.as_str()).collect();
@@ -82,17 +87,17 @@ fn a_model_is_taken_from_a_file_in_any_encoding() {
             file: "parts.lib".into(),
             ..Simulation::default()
         };
-        simulation.take_in(&file).unwrap();
+        simulation.take_in(&file, &mut |_| None).unwrap();
         assert_eq!(simulation.text, ".subckt F A B\nC1 A B 10µ\n.ends\n");
         // What is there stays, whatever the file has by now.
-        simulation.take_in(b"").unwrap();
+        simulation.take_in(b"", &mut |_| None).unwrap();
         assert!(simulation.text.contains("10µ"));
     }
     let mut missing = Simulation {
         model: "G".into(),
         ..Simulation::default()
     };
-    assert!(missing.take_in(text.as_bytes()).is_err());
+    assert!(missing.take_in(text.as_bytes(), &mut |_| None).is_err());
     assert_eq!(missing.text, "");
 }
 
@@ -104,7 +109,7 @@ fn a_plain_element_takes_nothing_from_a_file() {
         params: [("value".to_owned(), "4k7".to_owned())].into(),
         ..Simulation::default()
     };
-    simulation.take_in(FILE.as_bytes()).unwrap();
+    simulation.take_in(FILE.as_bytes(), &mut |_| None).unwrap();
     assert_eq!(simulation.text, "");
 }
 
@@ -123,13 +128,10 @@ fn only_a_value_that_lost_its_character_is_remarked_on_in_a_symbol() {
         };
         simulation.resolve(&spec).unwrap().1
     };
-    assert_eq!(
-        warnings("C1 A B 10u ; at 25\u{fffd}C"),
-        Vec::<String>::new()
-    );
+    assert_eq!(warnings("C1 A B 10u ; at 25\u{fffd}C"), []);
     let lost = warnings("C1 A B 10\u{fffd}");
     assert_eq!(lost.len(), 1, "{lost:?}");
-    assert!(lost[0].contains("lost a character"), "{lost:?}");
+    assert!(lost[0].message.contains("lost a character"), "{lost:?}");
 }
 
 #[test]
@@ -139,11 +141,126 @@ fn a_micro_sign_that_a_wrong_decoding_lost_is_remarked_on() {
     assert_eq!(remarks.len(), 1, "{remarks:?}");
     assert_eq!(
         (remarks[0].severity, remarks[0].line),
-        (Severity::Warning, 2)
+        (Severity::Warning, Some(2))
     );
     let message = &remarks[0].message;
     assert!(
         message.starts_with("10\u{fffd} lost a character") && message.contains('µ'),
         "{message}"
     );
+}
+
+const IBS: &str = "[IBIS Ver] 4.2\n[Component] MCU\n[Manufacturer] Acme\n[Pin] signal_name model_name\n\
+                   1 PA0 m33\n2 PA1 sel1\n3 VSS GND\n[Model Selector] sel1\nm33 full\nm34 slow\n\
+                   [Model] m33\nModel_type I/O\n[Model] m34\nModel_type Output\n[End]\n";
+
+#[test]
+fn a_model_file_is_known_by_what_is_in_it() {
+    let ModelFile::Ibis(ibis) = ModelFile::read(IBS.as_bytes()).unwrap() else {
+        panic!("an IBIS file");
+    };
+    assert_eq!(ibis.components[0].pins.len(), 3);
+    let ModelFile::Spice(library) = ModelFile::read(FILE.as_bytes()).unwrap() else {
+        panic!("a SPICE file");
+    };
+    assert_eq!(library.text(), FILE);
+}
+
+#[test]
+fn a_model_selector_leads_to_the_buffers_of_a_pin() {
+    let ibis = Ibis::parse(IBS).unwrap();
+    let buffers = |at: usize| -> Vec<(&str, &str)> {
+        let found = ibis.buffers(&ibis.components[0].pins[at]);
+        found.map(|m| (&m.name[..], &m.kind[..])).collect()
+    };
+    assert_eq!(buffers(0), [("m33", "I/O")]);
+    assert_eq!(buffers(1), [("m33", "I/O"), ("m34", "Output")]);
+    assert_eq!(buffers(2), []);
+    let saved = serde_json::to_string(&ibis).unwrap();
+    assert_eq!(serde_json::from_str::<Ibis>(&saved).unwrap(), ibis);
+}
+
+#[test]
+fn a_report_reads_back_from_json() {
+    let text = format!("{FILE}.subckt BAD A B params: G=1\nX1 A B NONE\n.ends\n");
+    let library = Library::parse(&text).unwrap();
+    let mut report = library.report(None).unwrap();
+    report.models = library.models().to_vec();
+    assert!(report.models.iter().any(|m| m.parent.is_some()));
+    assert!(report.models.iter().any(|m| !m.missing.is_empty()));
+    assert!(
+        report
+            .remarks
+            .iter()
+            .any(|r| r.code == codes::SPICE_MISSING)
+    );
+    let saved = serde_json::to_string(&report).unwrap();
+    assert_eq!(serde_json::from_str::<Report>(&saved).unwrap(), report);
+}
+
+#[test]
+fn what_is_left_out_beside_a_model_is_said() {
+    let library = Library::parse(&format!("{FILE}.temp 85\n.include other.lib\n")).unwrap();
+    let remarks = library.report(Some("D1")).unwrap().remarks;
+    let left: Vec<&str> = (remarks.iter())
+        .filter(|r| r.code == codes::SPICE_LEFT_OUT)
+        .flat_map(|r| r.items.iter().map(String::as_str))
+        .collect();
+    assert_eq!(left, ["other.lib", ".temp 85"]);
+}
+
+/// A MOSFET with three pins and a bare `.model`, whose bulk goes to `bulk`.
+fn mosfet(bulk: &str) -> (SimModel, Vec<Diagnostic>) {
+    let spec = SymbolSpec::from_toml(
+        "name = 'Q'\nreference = 'Q'\npins = [\n\
+         { numbers = ['1'], name = 'G', kind = 'input' },\n\
+         { numbers = ['2'], name = 'D', kind = 'passive' },\n\
+         { numbers = ['3'], name = 'S', kind = 'passive' }]",
+    )
+    .unwrap();
+    let simulation = Simulation {
+        model: "BSS1".into(),
+        text: ".model BSS1 NMOS(LEVEL=3 VTO=1)\n".into(),
+        pins: [("B".to_owned(), bulk.to_owned())].into(),
+        params: [("VTO".to_owned(), "1.2".to_owned())].into(),
+        ..Simulation::default()
+    };
+    simulation.resolve(&spec).unwrap()
+}
+
+#[test]
+fn the_bulk_of_a_transistor_with_three_pins_goes_to_its_source() {
+    let (model, warnings) = mosfet("3");
+    assert_eq!(warnings, []);
+    assert_eq!(
+        (&model.kind[..], &model.name[..], &model.file[..]),
+        ("SUBCKT", "BSS1", "BSS1.ckt")
+    );
+    let nodes: Vec<_> = model
+        .nodes
+        .iter()
+        .map(|n| (&n.name[..], n.pin.as_deref()))
+        .collect();
+    assert_eq!(
+        nodes,
+        [("D", Some("2")), ("G", Some("1")), ("S", Some("3"))]
+    );
+    let library = Library::parse(&model.text).unwrap();
+    assert_eq!(library.check(), []);
+    let wrapper = library.model("BSS1").unwrap();
+    assert_eq!(wrapper.nodes, ["D", "G", "S"]);
+    assert!(model.text.contains("M1 D G S S BSS1_M"), "{}", model.text);
+    assert!(
+        model.text.contains(".model BSS1_M NMOS(LEVEL=3 VTO=1.2)"),
+        "{}",
+        model.text
+    );
+}
+
+#[test]
+fn an_open_bulk_is_pointed_out() {
+    let (model, warnings) = mosfet("");
+    assert_eq!(model.kind, "NMOS");
+    let codes: Vec<&str> = warnings.iter().map(|w| &w.code[..]).collect();
+    assert_eq!(codes, [codes::BULK_OPEN]);
 }
