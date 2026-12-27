@@ -111,15 +111,22 @@ impl Simulation {
                 names.join(", ")
             )));
         }
+        let mut mapping = BTreeMap::new();
+        for (node, pin) in &self.pins {
+            if mapping
+                .insert(node.to_ascii_lowercase(), pin.trim())
+                .is_some()
+            {
+                return Err(Error::Invalid(format!(
+                    "simulation: node {node} is mapped twice"
+                )));
+            }
+        }
         let mut missing = Vec::new();
         for node in nodes {
-            let given = self
-                .pins
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(&node.name));
-            let pin = match given {
-                Some((_, pin)) if pin.trim().is_empty() => None,
-                Some((_, pin)) => Some(find_pin(spec, pin.trim(), &mut warnings)?),
+            let pin = match mapping.get(&node.name.to_ascii_lowercase()).copied() {
+                Some("") => None,
+                Some(pin) => Some(find_pin(spec, pin, &mut warnings)?),
                 None => {
                     let pin = same_name(spec, &node.name);
                     if pin.is_none() {
@@ -139,26 +146,11 @@ impl Simulation {
                 missing.join(", ")
             )));
         }
-        for (i, node) in out.nodes.iter().enumerate() {
-            if node.pin.is_some()
-                && let Some(other) = out.nodes[..i].iter().find(|n| n.pin == node.pin)
-            {
-                return Err(Error::Invalid(format!(
-                    "simulation: nodes {} and {} both go to pin {}",
-                    other.name,
-                    node.name,
-                    node.pin.as_deref().unwrap_or_default()
-                )));
-            }
-        }
+        let connected = connected_pins(&out.nodes)?;
         let open: Vec<String> = spec
             .pins
             .iter()
-            .filter(|p| {
-                !p.numbers
-                    .iter()
-                    .any(|n| out.nodes.iter().any(|m| m.pin.as_ref() == Some(n)))
-            })
+            .filter(|p| !p.numbers.iter().any(|n| connected.contains_key(n.as_str())))
             .map(|p| format!("{} ({})", p.numbers.join(", "), p.label()))
             .collect();
         if !open.is_empty() {
@@ -316,6 +308,22 @@ impl Simulation {
     }
 }
 
+/// Units may share a pin, but two model nodes must not share its number.
+pub(crate) fn connected_pins(nodes: &[SimNode]) -> Result<BTreeMap<&str, &str>, Error> {
+    let mut connected = BTreeMap::new();
+    for node in nodes {
+        if let Some(pin) = node.pin.as_deref()
+            && let Some(other) = connected.insert(pin, node.name.as_str())
+        {
+            return Err(Error::Invalid(format!(
+                "simulation: nodes {other} and {} both go to pin {pin}",
+                node.name
+            )));
+        }
+    }
+    Ok(connected)
+}
+
 /// The number of the pin given by number or name. On a grid array, one pin's name can be
 /// another's number: that is said in `warnings`.
 fn find_pin(spec: &SymbolSpec, pin: &str, warnings: &mut Vec<String>) -> Result<String, Error> {
@@ -444,6 +452,7 @@ params = { RS = "0.2" }
         assert!(error("inn = \"4\"", "inn = \"3\"").contains("inp and inn both go to pin 3"));
         assert!(error("inn = \"4\"", "inn = \"9\"").contains("no single pin 9"));
         assert!(error("inn = \"4\"", "minus = \"4\"").contains("no node minus"));
+        assert!(error("inn = \"4\"", "inn = \"4\"\nINN = \"6\"").contains("mapped twice"));
         assert!(error("model = \"amp\"", "model = \"BROKEN\"").contains("does not simulate"));
         assert!(error("model = \"amp\"", "element = \"R\"").contains("one parameter, `value`"));
     }

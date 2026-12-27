@@ -440,6 +440,28 @@ pub fn apply(before: &SchSymbol, edit: &SymbolEdit) -> Result<(SchSymbol, Vec<St
         let (model, more) = simulation.resolve(&describe(&s))?;
         s.simulation = Some(model);
         warnings.extend(more);
+    } else if let Some(model) = &mut s.simulation {
+        // Look up each original number once so a swap cannot cascade.
+        let renumbered: BTreeMap<_, _> = edit
+            .pins
+            .iter()
+            .filter_map(|e| Some((&e.number, e.new_number.as_deref()?.trim())))
+            .collect();
+        for node in &mut model.nodes {
+            let Some(pin) = &mut node.pin else { continue };
+            if edit.remove_pins.contains(pin) {
+                return invalid(format!(
+                    "simulation node {} uses pin {pin}; give a new simulation mapping to remove it",
+                    node.name
+                ));
+            }
+            if let Some(&number) = renumbered.get(pin) {
+                number.clone_into(pin);
+            }
+        }
+        if !renumbered.is_empty() {
+            simulation::connected_pins(&model.nodes)?;
+        }
     }
     if s == *before {
         return invalid("the edit changes nothing");
