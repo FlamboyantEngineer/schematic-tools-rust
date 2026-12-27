@@ -154,13 +154,15 @@ keep the encoding, so bytes that no edit touches stay.
   HSPICE sections (`.endl`).
 - A model is looked for in the subcircuit that uses it, then in those around it, then in the file.
 - Devices that name a model: `X D Q J Z M S W`, `R C L` (before or after the value), `K` (after the
-  coupling), `O` and `A` (the last word). For `R C L` a name that a `.param` or a subcircuit has is
+  coupling), `O` and `A` (the last word), and `U N P Y T` with any number of nodes. In a digital device,
+  an `O` or `N` with `DGTLNET=` and a `uio` model, which names its converters in quotes, a name
+  counts only when the file has a model of that kind: `IO_STD` is built in, not missing. For `R C L` a name that a `.param` or a subcircuit has is
   a value.
 - A name that the file does not have is missing in the model that uses it and in up to 64
   (`MAX_NESTING`) subcircuits around it, always in the outermost.
 - Nodes after `OPTIONAL:` are not in the node list; an instance may connect them or not.
-- `extract` takes a model with what it uses, the file's own `.param`, `.func`, `.global` and
-  `.options`, and those of the model's own library section. Refused: an encrypted file, a model
+- `extract` takes a model with what it uses, the file's own `.param` or `.params`, `.func`,
+  `.global` and `.option` in every spelling (`.opt`, `.options`), and those of the model's own library section. Refused: an encrypted file, a model
   that several sections define, and one that needs a parameter only another section has.
 - `set_param` and `rename` change only the value or name itself. Refused: a value spread over
   lines, a new name that does not read back as one, and an edit that the model would not have

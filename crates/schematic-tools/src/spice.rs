@@ -826,31 +826,37 @@ impl Library {
                 }
                 continue;
             }
-            let Some(used) = used_model(&words, &|n| names.has(n)) else {
-                continue;
-            };
-            let model = names.find(&used, open.last().copied(), line.section);
-            let start = offset(&line.text, used.name);
-            uses.push(Use {
-                line: at,
-                at: start..start + used.name.len(),
-                model,
-            });
-            let surely = match used.certain {
-                Certain::Yes => true,
-                Certain::UnlessParameter => !params.contains(&used.name.to_ascii_lowercase()),
-                Certain::No => false,
-            };
-            if model.is_some() || !surely {
-                continue;
-            }
-            // A `.model` names its own base; its subcircuits have the name too.
-            let inner = open.iter().skip(1).rev().take(MAX_NESTING).rev();
-            for id in open.first().into_iter().chain(inner).chain(&line.model) {
-                // Not one without an end: its lines are not known.
-                let within = line.span.1 < self.models[*id].lines.1;
-                if within && told.insert((*id, used.name.to_owned())) {
-                    missing.push((*id, used.name.to_owned()));
+            for used in used_models(&words, &|n| names.has(n)) {
+                let model = names.find(&used, open.last().copied(), line.section);
+                if used.certain == Certain::IfOfItsKind
+                    && !model.is_some_and(|m| {
+                        (self.models[m].kind == ModelKind::Subcircuit) == used.subcircuit
+                    })
+                {
+                    continue;
+                }
+                let start = offset(&line.text, used.name);
+                uses.push(Use {
+                    line: at,
+                    at: start..start + used.name.len(),
+                    model,
+                });
+                let surely = match used.certain {
+                    Certain::Yes => true,
+                    Certain::UnlessParameter => !params.contains(&used.name.to_ascii_lowercase()),
+                    Certain::No | Certain::IfOfItsKind => false,
+                };
+                if model.is_some() || !surely {
+                    continue;
+                }
+                // A `.model` names its own base; its subcircuits have the name too.
+                let inner = open.iter().skip(1).rev().take(MAX_NESTING).rev();
+                for id in open.first().into_iter().chain(inner).chain(&line.model) {
+                    // Not one without an end: its lines are not known.
+                    let within = line.span.1 < self.models[*id].lines.1;
+                    if within && told.insert((*id, used.name.to_owned())) {
+                        missing.push((*id, used.name.to_owned()));
+                    }
                 }
             }
         }
@@ -1012,7 +1018,7 @@ impl Library {
         Ok(out)
     }
 
-    /// The file's own `.param`, `.func`, `.global` and `.options` lines, not those of a
+    /// The file's own `.param`, `.func`, `.global` and `.option` lines, not those of a
     /// subcircuit.
     fn shared(&self) -> Vec<&Line> {
         let mut subcircuits = self
@@ -1029,7 +1035,10 @@ impl Library {
                     inside = inside.max(m.lines.1);
                 }
                 let head = l.head();
-                at > inside && matches!(head.as_str(), ".param" | ".func" | ".global" | ".options")
+                at > inside
+                    && (is_param(&head)
+                        || head.starts_with(".opt")
+                        || matches!(head.as_str(), ".func" | ".global"))
             })
             .collect()
     }
@@ -1263,6 +1272,14 @@ impl Library {
         let mut places = places.ok_or_else(|| self.damaged(id))?;
         places.sort_unstable_by_key(|p| p.start);
         let after = self.reread(&self.with(&places, new))?;
+        // A digital interface has the names of its converters as values.
+        let quotes = ['"', '\''];
+        let same_param = |(a, b): (&(String, String), &(String, String))| {
+            let renamed = a.1.starts_with(quotes)
+                && a.1.trim_matches(quotes).eq_ignore_ascii_case(name)
+                && b.1.trim_matches(quotes) == new;
+            a.0 == b.0 && (a.1 == b.1 || renamed)
+        };
         let targets = |l: &Self| -> Vec<Option<usize>> { l.uses.iter().map(|u| u.model).collect() };
         let same = after.models.len() == self.models.len()
             && self
@@ -1272,7 +1289,9 @@ impl Library {
                 .enumerate()
                 .all(|(i, (a, b))| {
                     let name = if models.contains(&i) { new } else { &a.name };
-                    b.name == name && a.kind == b.kind && a.nodes == b.nodes && a.params == b.params
+                    let params = a.params.len() == b.params.len()
+                        && a.params.iter().zip(&b.params).all(same_param);
+                    b.name == name && a.kind == b.kind && a.nodes == b.nodes && params
                 })
             && targets(self) == targets(&after);
         if !same {
@@ -1682,6 +1701,9 @@ enum Certain {
     /// `R1 a b RX` may have its value from a parameter.
     UnlessParameter,
     No,
+    /// Any word at its place can be something else: it counts only when the file has a model of
+    /// the kind that the line asks for.
+    IfOfItsKind,
 }
 
 /// The model that a line names.
@@ -1698,7 +1720,44 @@ fn bare_words<'a>(words: &[&'a str]) -> Vec<&'a str> {
     bare.filter(|w| !w.ends_with(':')).collect()
 }
 
-/// The word of a line that names a model. `known` tells whether the file has a model of a name.
+/// The words of a line that name models. `known` tells whether the file has a model of a name.
+fn used_models<'a>(words: &[&'a str], known: &dyn Fn(&str) -> bool) -> Vec<Used<'a>> {
+    let head = words.first().map_or("", |w| *w);
+    let kind = words.get(2).map_or("", |w| *w);
+    let interface = head.eq_ignore_ascii_case(".model") && kind.eq_ignore_ascii_case("uio");
+    let one = used_model(words, known);
+    let listed = |name: &'a str| Used {
+        name,
+        subcircuit: interface,
+        certain: Certain::IfOfItsKind,
+    };
+    let letter = head.chars().next().map(|c| c.to_ascii_lowercase());
+    let more: Vec<&str> = if interface {
+        // PSpice's digital interfaces name their converters: `AtoD1="AtoD_LS"`.
+        let values = words[3..].iter().filter(|w| w.starts_with(['"', '\'']));
+        values.map(|w| w.trim_matches(['"', '\''])).collect()
+    } else if one.is_none() && matches!(letter, Some('u' | 'n' | 'o' | 'p' | 'y' | 't')) {
+        // Digital devices of PSpice and lines of ngspice: a varying number of nodes, then the
+        // models. `DGTLNET=net MODEL` has one more behind the parameter.
+        let nets = words
+            .windows(4)
+            .filter(|w| w[0].eq_ignore_ascii_case("dgtlnet"));
+        let behind = nets.filter(|w| w[1] == "=").map(|w| w[3]);
+        let bare = bare_words(words);
+        bare.get(2..)
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .chain(behind)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let more = more.into_iter().filter(|w| known(w)).map(listed);
+    one.into_iter().chain(more).collect()
+}
+
+/// The one word of a line that names a model. `known` tells whether the file has a model of a name.
 fn used_model<'a>(words: &[&'a str], known: &dyn Fn(&str) -> bool) -> Option<Used<'a>> {
     let yes = |name| Used {
         name,
@@ -1794,7 +1853,7 @@ fn is_section(word: &str) -> bool {
 }
 
 fn is_param(head: &str) -> bool {
-    head == ".param"
+    matches!(head, ".param" | ".params")
 }
 
 /// The parameters or the function a `.param` or `.func` line defines, in lower case.
