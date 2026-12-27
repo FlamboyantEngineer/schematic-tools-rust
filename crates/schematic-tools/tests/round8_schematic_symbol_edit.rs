@@ -157,6 +157,47 @@ fn blanks_around_a_number_mean_nothing() {
     }
     let (s, _) = apply(&s, &renumber(" 7 ")).unwrap();
     assert_eq!(pin(&s, "7").name, "A");
+    assert_eq!(s.simulation.unwrap().nodes[0].pin.as_deref(), Some("7"));
+}
+
+#[test]
+fn a_model_follows_pin_swaps_and_needs_a_new_mapping_for_removed_pins() {
+    let mut part = spec(DIODE);
+    let mut model = Simulation {
+        model: "M".into(),
+        text: ".subckt M A K spare\nR1 A K 1\n.ends".into(),
+        pins: [("spare".to_owned(), String::new())].into(),
+        ..Simulation::default()
+    };
+    part.simulation = Some(model.clone());
+    let before = build(&part).unwrap().symbol;
+    let swap = pins(
+        [("1", "2"), ("2", "1")]
+            .map(|(old, new)| PinEdit {
+                new_number: Some(new.into()),
+                ..change(old)
+            })
+            .into(),
+    );
+    let (after, _) = apply(&before, &swap).unwrap();
+    let nodes = after.simulation.unwrap().nodes;
+    assert_eq!(nodes[0].pin.as_deref(), Some("2"));
+    assert_eq!(nodes[1].pin.as_deref(), Some("1"));
+    assert_eq!(nodes[2].pin, None);
+
+    let mut remove = SymbolEdit {
+        remove_pins: vec!["1".into()],
+        ..SymbolEdit::default()
+    };
+    let error = apply(&before, &remove).unwrap_err().to_string();
+    assert!(
+        error.contains("node A") && error.contains("pin 1"),
+        "{error}"
+    );
+    model.pins.insert("A".into(), String::new());
+    remove.simulation = Some(model);
+    let (after, _) = apply(&before, &remove).unwrap();
+    assert_eq!(after.simulation.unwrap().nodes[0].pin, None);
 }
 
 #[test]

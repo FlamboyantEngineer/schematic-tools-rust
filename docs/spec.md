@@ -52,6 +52,8 @@ description from `SchSymbol::description` of `ecad-model`; an empty one or `~` d
   several pins of a unit have that number, all of them change, with a warning.
 - A KiCad stack (`Pin::stack`) keeps its list of numbers unless the edit changes or removes one of its
   pins; then each pin has only its own number.
+- Simulation nodes follow their pins when numbers change, including swaps. Removing a connected
+  pin requires a new simulation mapping in the same edit, even if another pin takes that number.
 - A pin that is named by its number is named by the new one; an empty name gives the number.
 - A hidden pin does not become a power input: it gets passive, with a warning.
 - `add_pins` and a new `side` use the next free place on that side, or `at` in millimetres. At a
@@ -68,7 +70,8 @@ description from `SchSymbol::description` of `ecad-model`; an empty one or `~` d
 - `model` names a `.subckt` or `.model` in `file` or `text`; `element` is `R`, `C` or `L` without
   a model.
 - Every node goes to a pin: by name when they agree, else by `pins`. An empty pin leaves the node
-  open. A node without either is an error.
+  open. A node without either is an error. A node may only be mapped once, even across spellings
+  that differ in ASCII case.
 - The result holds the chosen model and what it uses, no more.
 - Encrypted models are refused, and so is a model that several HSPICE `.lib` sections define.
 - What is the number of one pin and the name of another means the number, with a warning.
