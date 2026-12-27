@@ -2,13 +2,13 @@
 
 use ecad_model::geometry::{Fill, to_mm};
 use ecad_model::schematic::{SchGraphic, SchSymbol};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::Error;
 use crate::shape::Primitive;
 
 /// A shape of a symbol of a library.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShapeDescription {
     /// Its place in the order of drawing, through all units.
     pub index: usize,
@@ -18,10 +18,13 @@ pub struct ShapeDescription {
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub shape: Option<Primitive>,
     /// The corners of the box around it, when `shape` is absent.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounds: Option<[[f64; 2]; 2]>,
     /// Line width in millimetres; 0 for none and for the thinnest one.
     pub width: f64,
+    /// The colour of the line as `#rrggbb`, when it has one of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<String>,
     /// `none`, `outline`, `background` or a colour as `#rrggbb`.
     pub fill: String,
 }
@@ -46,6 +49,7 @@ pub fn describe_shapes(s: &SchSymbol) -> Vec<ShapeDescription> {
             bounds: shape.is_none().then_some(bounds),
             shape,
             width: to_mm(g.stroke.width.max(0)),
+            stroke: g.stroke.color.map(|c| c.hex()),
             fill: match g.fill {
                 Fill::None => "none".to_owned(),
                 Fill::Outline => "outline".to_owned(),

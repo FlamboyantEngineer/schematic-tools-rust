@@ -1,5 +1,6 @@
 //! What a spec and a model file can hold beyond the plain case.
 
+use ecad_model::Diagnostic;
 use schematic_tools::decode_text;
 use schematic_tools::simulation::Simulation;
 use schematic_tools::symbol::{SymbolSpec, build};
@@ -28,13 +29,17 @@ fn resolved(model: &str, text: &str) -> Result<Vec<String>, String> {
         ..Simulation::default()
     };
     let done = sim.resolve(&spec(DIODE));
-    done.map(|(_, warnings)| warnings)
+    done.map(|(_, notes)| notes.into_iter().map(|n| n.message).collect())
         .map_err(|e| e.to_string())
 }
 
 #[test]
 fn a_name_that_is_also_a_ball_number_is_pointed_out() {
-    let hint = |warnings: &[String]| warnings.iter().any(|w| w.contains("called A1 write B1"));
+    let hint = |warnings: &[Diagnostic]| {
+        warnings
+            .iter()
+            .any(|w| w.message.contains("called A1 write B1"))
+    };
     let with = |units: &str| build(&spec(&format!("{MEMORY}units = [{units}]")));
     let w = with(r#"{ left = ["A0", "A1"] }"#).unwrap().warnings;
     assert!(hint(&w), "{w:?}");

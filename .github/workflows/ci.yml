@@ -42,12 +42,15 @@ jobs:
         with:
           toolchain: 1.100.1
           components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
       - name: Format
         working-directory: schematic-tools-rust
         run: cargo fmt --all --check
       - name: Check the code quality rules
         working-directory: schematic-tools-rust
-        run: python3 scripts/check-slop.py
+        run: |
+          python3 scripts/check-slop.py
+          python3 scripts/check-packages.py
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny@0.22.3,cargo-machete@0.10.1
@@ -61,4 +64,5 @@ jobs:
         run: >-
           python3 scripts/clean-build.py clippy --locked --all-targets -- -D warnings
           ::: clippy --locked -p schematic-tools --no-default-features -- -D warnings
+          ::: check --locked -p schematic-tools --target wasm32-unknown-unknown
           ::: test --locked

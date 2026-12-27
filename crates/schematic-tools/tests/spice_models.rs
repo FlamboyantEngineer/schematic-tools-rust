@@ -51,7 +51,7 @@ fn a_renamed_digital_model_is_renamed_where_a_device_uses_it() {
 #[test]
 fn a_built_in_model_of_a_digital_device_is_not_missing() {
     let library = Library::parse(".subckt S A\nU1 STIM(1,1) DPWR DGND A IO_STD\n.ends\n").unwrap();
-    assert!(library.model("S").unwrap().missing.is_empty());
+    assert_eq!(library.model("S").unwrap().missing, Vec::<String>::new());
     // A node with the name of a subcircuit is none.
     let node =
         ".subckt G A OUT\nU1 inv DPWR DGND A OUT D1 IO1\n.ends\n.subckt OUT A\nR1 A 0 1\n.ends\n";

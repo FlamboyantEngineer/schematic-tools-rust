@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ecad_model::geometry::{BBox, Fill, HAlign, Point, Stroke};
+use ecad_model::geometry::{BBox, Color, Fill, HAlign, Point, Stroke};
 use ecad_model::schematic::{FieldRole, SchGraphic, SchSymbol};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -75,6 +75,9 @@ pub struct Graphic {
     /// Line width in millimetres, 0.254 by default.
     #[serde(default = "default_width")]
     pub width: f64,
+    /// Colour of the line as `#rrggbb`, that of the theme when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<String>,
     /// Only a rectangle, polygon or circle can be filled.
     #[serde(default, skip_serializing_if = "Paint::is_none")]
     pub fill: Paint,
@@ -98,6 +101,15 @@ pub enum Paint {
     Outline,
     /// Fill with the symbol background colour.
     Background,
+    /// Fill with this colour, `#rrggbb`.
+    #[serde(untagged)]
+    Color(String),
+}
+
+/// A colour of a spec.
+fn color(text: &str) -> Result<Color, Error> {
+    let color = text.parse::<Color>().ok().filter(|_| text.starts_with('#'));
+    color.ok_or_else(|| invalid(format!("{text:?} is no colour such as #ff8000")))
 }
 
 impl Paint {
@@ -109,13 +121,14 @@ impl Paint {
 impl Graphic {
     fn draw(&self, remaining: &mut usize) -> Result<SchGraphic, Error> {
         let shape = self.shape.shape(remaining)?;
-        let fill = match self.fill {
+        let fill = match &self.fill {
             Paint::None => Fill::None,
             _ if !self.shape.is_closed() => {
                 return Err(invalid("Fill only a polygon, rectangle or circle"));
             }
             Paint::Outline => Fill::Outline,
             Paint::Background => Fill::Background,
+            Paint::Color(text) => Fill::Color(color(text)?),
         };
         let width = length("width", self.width, MIN_SIZE, MAX_WIDTH)?;
         Ok(SchGraphic {
@@ -123,6 +136,7 @@ impl Graphic {
             fill,
             stroke: Stroke {
                 width,
+                color: self.stroke.as_deref().map(color).transpose()?,
                 ..Stroke::default()
             },
         })
@@ -283,8 +297,14 @@ impl Drawing {
 
 /// JSON Schema of a list of [`super::Graphic`].
 pub(crate) fn shapes_schema() -> Value {
+    const COLOR: &str = "^#[0-9a-fA-F]{6}$";
     let items = schemas(|closed| {
         let mut own = vec![
+            (
+                "stroke",
+                json!({"type":"string","pattern":COLOR,"description":"Color of the line as #rrggbb. Leave it out for the color of the theme."}),
+                false,
+            ),
             (
                 "width",
                 json!({"type":"number","minimum":MIN_SIZE,"maximum":MAX_WIDTH,"description":"Stroke width in mm, default 0.254."}),
@@ -299,7 +319,7 @@ pub(crate) fn shapes_schema() -> Value {
         if closed {
             own.push((
                 "fill",
-                json!({"type":"string","enum":["none","outline","background"],"description":"Fill with the outline or background color. Default none."}),
+                json!({"anyOf":[{"enum":["none","outline","background"]},{"type":"string","pattern":COLOR}],"description":"Fill with the outline or background color, or with one as #rrggbb. Default none."}),
                 false,
             ));
         }

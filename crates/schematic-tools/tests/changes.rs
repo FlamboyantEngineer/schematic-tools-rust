@@ -1,0 +1,180 @@
+//! What is different after an edit, the errors of an edit, and the simulation model that follows it.
+
+use ecad_model::schematic::SchSymbol;
+use schematic_tools::edit::{Change, PinChange, SymbolEdit, apply, changes};
+use schematic_tools::simulation::Simulation;
+use schematic_tools::symbol::{SymbolSpec, build};
+use schematic_tools::{Error, codes};
+use serde_json::{Value, json};
+
+fn diode() -> SchSymbol {
+    let spec: SymbolSpec = serde_json::from_value(json!({
+        "name": "D1", "reference": "D",
+        "pins": [{"numbers": ["1"], "name": "K", "kind": "passive"},
+                 {"numbers": ["2"], "name": "A", "kind": "passive"}],
+        "simulation": {"model": "DX", "text": ".model DX D(IS=1f)"},
+    }))
+    .unwrap();
+    build(&spec).unwrap().symbol
+}
+
+fn edit(value: Value) -> SymbolEdit {
+    serde_json::from_value(value).unwrap()
+}
+
+/// The diode as a reader of a KiCad library gives it, with these `Sim.Pins`.
+fn from_library(pins: &str) -> SchSymbol {
+    let mut s = diode();
+    s.simulation = None;
+    s.properties.insert("Sim.Pins".to_owned(), pins.to_owned());
+    s
+}
+
+#[test]
+fn a_simulation_model_follows_the_numbers_of_its_pins() {
+    let swap = edit(json!({"pins": [{"number": "1", "new_number": "2"},
+                                    {"number": "2", "new_number": "1"}]}));
+    let (after, warnings) = apply(&diode(), &swap).unwrap();
+    let nodes = after.simulation.unwrap().nodes;
+    let nodes: Vec<_> = nodes
+        .iter()
+        .map(|n| (&n.name[..], n.pin.as_deref()))
+        .collect();
+    assert_eq!(nodes, [("A", Some("1")), ("K", Some("2"))]);
+    assert_eq!(warnings, []);
+
+    let (after, warnings) = apply(&from_library("2=A 1=K"), &swap).unwrap();
+    assert_eq!(after.properties["Sim.Pins"], "1=A 2=K");
+    assert_eq!(warnings, []);
+    let (after, _) = apply(&from_library(r#""2"="the \" node" 1=K 7=X"#), &swap).unwrap();
+    assert_eq!(after.properties["Sim.Pins"], r#"1="the \" node" 2=K 7=X"#);
+}
+
+#[test]
+fn a_kicad_library_keeps_the_model_of_renumbered_pins() {
+    use kicad_tools::library::{put_symbol, read_symbol, simulation, update_symbol};
+    let library = put_symbol(None, &diode(), false).unwrap().text;
+    let before = read_symbol(&library, "D1").unwrap().item;
+    let swap = edit(json!({"pins": [{"number": "1", "new_number": "2"},
+                                    {"number": "2", "new_number": "1"}]}));
+    let (after, _) = apply(&before, &swap).unwrap();
+    let library = update_symbol(&library, "D1", &after).unwrap().text;
+    let model = simulation(&read_symbol(&library, "D1").unwrap().item).unwrap();
+    let nodes = model.nodes.iter().map(|n| (&n.name[..], n.pin.as_deref()));
+    assert_eq!(
+        nodes.collect::<Vec<_>>(),
+        [("A", Some("1")), ("K", Some("2"))]
+    );
+}
+
+#[test]
+fn the_node_of_a_removed_pin_is_open_and_said() {
+    let remove = edit(json!({"remove_pins": ["1"]}));
+    let (after, warnings) = apply(&from_library("2=A 1=K"), &remove).unwrap();
+    assert_eq!(after.properties["Sim.Pins"], "2=A");
+    let [note] = &warnings[..] else {
+        panic!("{warnings:?}")
+    };
+    assert_eq!(
+        (&note.code[..], &note.items[..]),
+        (codes::NODE_LEFT_OPEN, &["1".to_owned()][..])
+    );
+}
+
+#[test]
+fn a_pin_map_that_the_edit_sets_stays_as_given() {
+    let both = edit(json!({"pins": [{"number": "1", "new_number": "3"}],
+                           "fields": {"Sim.Pins": "1=K 2=A"}}));
+    let (after, _) = apply(&from_library("2=A 1=K"), &both).unwrap();
+    assert_eq!(after.properties["Sim.Pins"], "1=K 2=A");
+}
+
+#[test]
+fn changes_are_data_with_a_line_for_people() {
+    let before = diode();
+    let it = edit(json!({
+        "description": "A diode", "fields": {"Sim.Enable": "1"},
+        "pins": [{"number": "1", "new_number": "3", "name": "C", "kind": "input", "clock": true,
+                  "pads": ["3", "4"]}],
+        "add_pins": [{"number": "9", "name": "X", "kind": "passive"}],
+    }));
+    let (after, _) = apply(&before, &it).unwrap();
+    let found = changes(&before, &after);
+    let pin = Change::Pin {
+        number: "1".to_owned(),
+        name: "K".to_owned(),
+        what: vec![
+            PinChange::Number("3".to_owned()),
+            PinChange::Name("C".to_owned()),
+            PinChange::Kind(schematic_tools::symbol::PinKind::Input),
+            PinChange::Mark {
+                inverted: false,
+                clock: true,
+            },
+            PinChange::Pads(vec!["3".to_owned(), "4".to_owned()]),
+        ],
+    };
+    assert!(found.contains(&pin), "{found:?}");
+    assert_eq!(
+        pin.to_string(),
+        "Pin 1 (K): number 3, name C, input, clock, pads 3, 4"
+    );
+    let own = |c: &Change| matches!(c, Change::Text { field, .. } if !field.starts_with("Sim."));
+    let texts: Vec<String> = found
+        .iter()
+        .filter(|c| own(c))
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(texts, ["Description: A diode"]);
+    let lines: Vec<String> = found.iter().map(ToString::to_string).collect();
+    assert!(lines.contains(&"Pin 9 (X) added".to_owned()), "{lines:?}");
+    assert!(
+        lines.contains(&"Simulation model changed".to_owned()),
+        "{lines:?}"
+    );
+    let saved = serde_json::to_value(&found).unwrap();
+    assert_eq!(serde_json::from_value::<Vec<Change>>(saved).unwrap(), found);
+    assert_eq!(changes(&before, &before), []);
+}
+
+#[test]
+fn a_caller_can_tell_the_errors_apart() {
+    let before = diode();
+    assert_eq!(
+        apply(&before, &edit(json!({"reference": "D"}))).unwrap_err(),
+        Error::NoChange
+    );
+    let missing = apply(&before, &edit(json!({"remove_pins": ["7"]}))).unwrap_err();
+    assert_eq!(
+        missing.to_string(),
+        "invalid: the symbol has no pin 7; its pins are 1, 2"
+    );
+    assert!(matches!(missing, Error::UnknownPin { number, .. } if number == "7"));
+
+    let spec: SymbolSpec = serde_json::from_value(json!({
+        "name": "D1", "pins": [{"numbers": ["1"], "name": "IN", "kind": "input"}],
+    }))
+    .unwrap();
+    let resolve = |model: &str, text: &str| {
+        let simulation = Simulation {
+            model: model.to_owned(),
+            text: text.to_owned(),
+            ..Simulation::default()
+        };
+        simulation.resolve(&spec).unwrap_err()
+    };
+    let text = ".subckt AMP IN temp\nR1 IN temp 1\n.ends\n";
+    assert_eq!(
+        resolve("AMP", text),
+        Error::UnmappedNodes(vec!["temp".to_owned()])
+    );
+    let unknown = Error::UnknownModel {
+        name: "OTHER".to_owned(),
+        known: vec!["AMP".to_owned()],
+    };
+    assert_eq!(resolve("OTHER", text), unknown);
+    assert_eq!(
+        resolve("AMP", ".prot\n.subckt AMP A\n"),
+        Error::Encrypted { line: 1 }
+    );
+}

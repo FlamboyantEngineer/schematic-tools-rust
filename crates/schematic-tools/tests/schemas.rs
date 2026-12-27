@@ -68,6 +68,7 @@ fn line() -> Graphic {
             end: [2.54; 2],
         },
         width: 2.54,
+        stroke: Some(one()),
         fill: Paint::None,
         unit: Some(1),
     }
@@ -96,6 +97,9 @@ fn the_schema_of_a_symbol_has_every_field() {
             unit: Some(1),
             inverted: true,
             clock: true,
+            pads: vec![one()],
+            hidden: true,
+            hidden_net: Some(one()),
         }],
         units: vec![Layout {
             left: vec![one()],
@@ -155,6 +159,9 @@ fn the_schema_of_an_edit_has_every_field() {
             clock: Some(true),
             side: Some(Edge::Left),
             at: Some([2.54; 2]),
+            pads: Some(vec![one()]),
+            hidden: Some(true),
+            hidden_net: Some(one()),
         }],
         add_pins: vec![NewPin {
             number: one(),
@@ -165,6 +172,9 @@ fn the_schema_of_an_edit_has_every_field() {
             unit: Some(1),
             inverted: true,
             clock: true,
+            pads: vec![one()],
+            hidden: true,
+            hidden_net: Some(one()),
         }],
         remove_pins: vec![one()],
         simulation: Some(simulation()),

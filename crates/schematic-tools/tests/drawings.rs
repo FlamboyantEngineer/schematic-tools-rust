@@ -354,3 +354,39 @@ fn an_edit_draws_and_erases_shapes() {
         assert!(known.contains_key(key), "{key}");
     }
 }
+
+#[test]
+fn colours_of_lines_and_areas_survive_a_description() {
+    let mut before = build(&spec(capacitor())).unwrap().symbol;
+    let closed = json!([
+        {"kind":"rect","start":[-2,-1],"end":[2,1],"fill":"#ff0000","stroke":"#00ff7f"},
+        {"kind":"line","start":[0,0],"end":[1,0],"stroke":"#112233"},
+        {"kind":"circle","center":[0,0],"radius":1,"fill":"background"},
+    ]);
+    let add = json!({ "add_shapes": closed });
+    (before, _) = apply(&before, &serde_json::from_value(add).unwrap()).unwrap();
+    let rect = &before.graphics[2];
+    assert_eq!(rect.fill, Fill::Color("#ff0000".parse().unwrap()));
+    assert_eq!(rect.stroke.color, Some("#00ff7f".parse().unwrap()));
+    for at in 0..before.graphics.len() {
+        let mut shape = serde_json::to_value(&describe_shapes(&before)[at]).unwrap();
+        shape.as_object_mut().unwrap().remove("index");
+        let edit = json!({"remove_shapes":[at],"add_shapes":[shape]});
+        let mut expected = before.graphics.clone();
+        let moved = expected.remove(at);
+        expected.push(moved);
+        let edit: SymbolEdit = serde_json::from_value(edit).unwrap();
+        let after = apply(&before, &edit);
+        if at + 1 == before.graphics.len() {
+            // The last one ends up where it was.
+            assert_eq!(after.unwrap_err(), Error::NoChange);
+        } else {
+            assert_eq!(after.unwrap().0.graphics, expected, "shape {at}");
+        }
+    }
+    for bad in ["red", "#12", "ff0000"] {
+        let edit = json!({"add_shapes":[{"kind":"rect","start":[0,0],"end":[1,1],"fill":bad}]});
+        let error = apply(&before, &serde_json::from_value(edit).unwrap()).unwrap_err();
+        assert!(error.to_string().contains("no colour"), "{error}");
+    }
+}

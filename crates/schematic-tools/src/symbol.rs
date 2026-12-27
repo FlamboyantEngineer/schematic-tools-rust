@@ -15,29 +15,83 @@ mod drawing;
 
 pub use drawing::{Direction, Drawing, Graphic, Paint, Placement, drawing_schema};
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use ecad_model::board::Board;
-use ecad_model::geometry::{Coord, Fill, HAlign, Point, Shape, Stroke, Text, TextStyle, VAlign};
+use ecad_model::Diagnostic;
+use ecad_model::geometry::{
+    Coord, Fill, HAlign, Point, Shape, Stroke, Text, TextStyle, VAlign, to_mm,
+};
+use ecad_model::nets;
 use ecad_model::schematic::{
     Field, FieldRole, Pin, PinDecoration, PinElectrical, SchGraphic, SchSymbol, UnitBody,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::Error;
 use crate::schema::{flag, list, object, text, texts};
 use crate::simulation::Simulation;
+use crate::{Error, codes};
 pub(crate) use drawing::{add_shapes, shapes_schema};
 
-/// The pin grid, and the distance between neighbouring pins.
-const GRID: Coord = 2_540_000;
-/// Text height of names, numbers and fields.
-const TEXT: Coord = 1_270_000;
+/// The pin grid of both tools, and the usual distance between neighbouring pins.
+pub(crate) const GRID: Coord = 2_540_000;
+/// The usual text height of names, numbers and fields.
+pub(crate) const TEXT: Coord = 1_270_000;
 /// Distance of a pin name from the body's edge.
-const NAME_OFFSET: Coord = 508_000;
-/// Room for one character of a pin name.
-const CHAR: Coord = 1_150_000;
+pub(crate) const NAME_OFFSET: Coord = 508_000;
+
+/// The measures of a drawn box. The default is what most libraries of both tools have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Style {
+    /// Distance between neighbouring pins, 2.54 mm. The body is a whole number of these large, and the
+    /// pins sit on multiples of it, so on a sheet's grid when it is one.
+    pub pitch: Coord,
+    /// Length of every pin. `None` for 2.54 mm, or 5.08 mm when the pin numbers need it.
+    pub pin_length: Option<Coord>,
+    /// Text height of names, numbers and fields, 1.27 mm.
+    pub text: Coord,
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Self {
+            pitch: GRID,
+            pin_length: None,
+            text: TEXT,
+        }
+    }
+}
+
+impl Style {
+    /// Room for one character of a pin name.
+    fn char(&self) -> Coord {
+        self.text * 115 / 127
+    }
+
+    /// Rounds up to whole steps between pins.
+    fn steps(&self, v: Coord) -> Coord {
+        let v = v.max(0);
+        v.div_euclid(self.pitch) + Coord::from(v % self.pitch != 0)
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        let far = 10 * GRID;
+        for (what, v, least) in [
+            ("pitch", self.pitch, GRID / 20),
+            ("text", self.text, GRID / 20),
+            ("pin_length", self.pin_length.unwrap_or(GRID), 0),
+        ] {
+            if !(least..=far).contains(&v) {
+                return Err(Error::Invalid(format!(
+                    "style.{what} is from {} to {} mm",
+                    to_mm(least),
+                    to_mm(far)
+                )));
+            }
+        }
+        Ok(())
+    }
+}
 
 /// What to draw.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -114,6 +168,16 @@ pub struct PinSpec {
     /// Drawn with a clock wedge.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clock: bool,
+    /// The footprint's pads this pin goes to, when they are others than its one number: a pin `S` on
+    /// the pads 1, 2 and 3. A file format without such a map says what it lost.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pads: Vec<String>,
+    /// Not shown on the sheet, as the supply pins of gates in old libraries.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    /// The net a hidden pin is on without a wire (Altium).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_net: Option<String>,
 }
 
 /// What a pin does electrically.
@@ -199,6 +263,9 @@ pub fn schema() -> Value {
             "group": text("Without units only. Pins in one group stay together."),
             "side": side_schema("Without units only. The side of the body, in place of the usual one for the pin's kind."),
             "unit": {"type":"integer","minimum":1,"description":"Without units only. Which unit the pin belongs to."},
+            "pads": {"type":"array","items":{"type":"string"},"description":"Pads of the footprint, only when they are not the pin's number. For one pin that goes to several pads."},
+            "hidden": flag("Not shown on the sheet. Avoid it: a wire cannot reach the pin."),
+            "hidden_net": text("The net of a hidden pin, for Altium."),
         }),
         &["numbers", "kind"],
     );
@@ -315,8 +382,9 @@ impl SymbolSpec {
 pub struct Symbol {
     /// The symbol at the origin with its first unit, the others in `other_units`.
     pub symbol: SchSymbol,
-    /// What the reader of the symbol should look at, such as pins the layout forgot.
-    pub warnings: Vec<String>,
+    /// What the reader of the symbol should look at, such as pins the layout forgot. The codes are in
+    /// [`codes`], and the items are the numbers of the pins.
+    pub warnings: Vec<Diagnostic>,
 }
 
 /// One unit's pins by side; `None` is a gap.
@@ -339,13 +407,23 @@ impl<'a> Sides<'a> {
     }
 }
 
-/// Draws the symbol.
+/// Draws the symbol in the usual [`Style`].
 ///
 /// # Errors
 /// When the spec has no name, a pin has no number or one with a blank in it, two pins
 /// have the same number, or the layout names a pin that does not exist or places one twice; when a
-/// drawing is mixed with a layout, has impossible geometry or does not place every pin; and when the simulation model does not go with the pins (see [`Simulation::resolve`]).
+/// drawing is mixed with a layout, has impossible geometry or does not place every pin; and when the
+/// simulation model does not go with the pins (see [`Simulation::resolve`]).
 pub fn build(spec: &SymbolSpec) -> Result<Symbol, Error> {
+    build_with(spec, &Style::default())
+}
+
+/// [`build`] with other measures. They do not change a [`Drawing`] but for the text height.
+///
+/// # Errors
+/// As [`build`], and for a measure below 0.127 mm or above 25.4 mm.
+pub fn build_with(spec: &SymbolSpec, style: &Style) -> Result<Symbol, Error> {
+    style.check()?;
     let invalid = |s: String| Err(Error::Invalid(s));
     if spec.name.trim().is_empty() {
         return invalid("the symbol has no name".into());
@@ -372,8 +450,14 @@ pub fn build(spec: &SymbolSpec) -> Result<Symbol, Error> {
                 return invalid(format!("pin number {n} is used twice"));
             }
         }
+        if !p.pads.is_empty() && p.numbers.len() > 1 {
+            return invalid(format!(
+                "pin {} has several numbers, which are its pads; give `pads` to a pin with one",
+                p.numbers.join(", ")
+            ));
+        }
     }
-    let mut warnings = check_pins(spec);
+    let mut warnings = check(spec);
     let units = if spec.units.is_empty() {
         by_function(spec)?
     } else {
@@ -385,13 +469,16 @@ pub fn build(spec: &SymbolSpec) -> Result<Symbol, Error> {
     let widest = widest.map(|n| n.chars().count()).max().unwrap_or(1);
     let bubbles = spec.pins.iter().any(|p| p.inverted);
     let long = widest > if bubbles { 1 } else { 2 };
-    let length = if long { 2 * GRID } else { GRID };
+    let usual = if long { 2 * GRID } else { GRID };
+    let length = style.pin_length.unwrap_or(usual);
 
     let name = spec.library_name();
     let or = |a: &str, b: &str| if a.trim().is_empty() { b } else { a }.trim().to_owned();
     let designator = or(&spec.reference, "U");
     let value = or(&spec.value, &name);
-    let mut bodies = units.iter().map(|u| draw(u, length, &designator, &value));
+    let mut bodies = units
+        .iter()
+        .map(|u| draw(u, style, length, &designator, &value));
     let first = bodies.next().unwrap_or_default();
     let mut symbol = SchSymbol {
         designator: designator.clone(),
@@ -419,8 +506,8 @@ pub fn build(spec: &SymbolSpec) -> Result<Symbol, Error> {
             position,
             rotation: 0.0,
             style: TextStyle {
-                height: TEXT,
-                width: TEXT,
+                height: style.text,
+                width: style.text,
                 h_align: HAlign::Left,
                 v_align,
                 ..TextStyle::default()
@@ -453,7 +540,8 @@ pub fn build(spec: &SymbolSpec) -> Result<Symbol, Error> {
     for (key, value) in &spec.fields {
         let own = ["Reference", "Value", "Footprint"];
         if own.iter().any(|o| o.eq_ignore_ascii_case(key.trim())) {
-            warnings.push(format!("field {key} is set by the symbol itself"));
+            let message = format!("field {key} is set by the symbol itself");
+            warnings.push(Diagnostic::warning(codes::OWN_FIELD, message).about(key.trim()));
         } else {
             property(key, value);
         }
@@ -470,40 +558,72 @@ pub fn build(spec: &SymbolSpec) -> Result<Symbol, Error> {
     Ok(Symbol { symbol, warnings })
 }
 
-/// Pins whose type or inversion does not go with their name.
-fn check_pins(spec: &SymbolSpec) -> Vec<String> {
+/// A warning about pins, with their numbers as its items.
+pub(crate) fn about_pins(
+    code: &str,
+    message: String,
+    numbers: impl IntoIterator<Item = impl AsRef<str>>,
+) -> Diagnostic {
+    let mut note = Diagnostic::warning(code, message);
+    let numbers = numbers.into_iter();
+    note.items = numbers.map(|n| n.as_ref().trim().to_owned()).collect();
+    note
+}
+
+/// Pins whose type or inversion does not go with their name, as [`build`] says too. A symbol of a
+/// library is checked by what [`describe`](crate::edit::describe) gives.
+pub fn check(spec: &SymbolSpec) -> Vec<Diagnostic> {
     let mut out = Vec::new();
+    // The other halves of differential pairs.
+    let positive = spec
+        .pins
+        .iter()
+        .map(|p| plain(p.label()).to_ascii_lowercase());
+    let positive: HashSet<String> = positive.filter(|n| n.ends_with("_p")).collect();
     for p in &spec.pins {
         let name = plain(p.label());
         let pin = format!("pin {} ({name})", p.numbers.join(", "));
+        let mut say = |code: &str, message: String| out.push(about_pins(code, message, &p.numbers));
         let supply = matches!(
             p.kind,
             PinKind::PowerInput | PinKind::PowerOutput | PinKind::Passive
         );
         if (is_ground(p.label()) || is_supply(&name)) && !supply {
-            out.push(format!("{pin} looks like a supply but is not a power pin"));
+            say(
+                codes::SUPPLY_TYPE,
+                format!("{pin} looks like a supply but is not a power pin"),
+            );
         }
         let unconnected = matches!(name.to_ascii_uppercase().as_str(), "NC" | "N/C" | "N.C.");
         if unconnected && p.kind != PinKind::NoConnect {
-            out.push(format!(
-                "{pin} is not of the type no_connect; keep it so only if it has to be wired"
-            ));
+            say(
+                codes::NO_CONNECT_TYPE,
+                format!(
+                    "{pin} is not of the type no_connect; keep it so only if it has to be wired"
+                ),
+            );
         }
         let bare = |s: &str| s.replace(['_', '-', ' '], "").to_ascii_lowercase();
         if p.numbers
             .iter()
             .any(|n| bare(&name) == bare(&format!("pin{n}")))
         {
-            out.push(format!(
-                "{pin} only repeats its number; leave the name out to call it {}",
-                p.numbers[0]
-            ));
+            say(
+                codes::NAME_REPEATS_NUMBER,
+                format!(
+                    "{pin} only repeats its number; leave the name out to call it {}",
+                    p.numbers.first().map_or("", String::as_str)
+                ),
+            );
         }
         let marked = p.inverted || p.name.contains("~{");
-        if !marked && is_active_low(&name, spec) {
-            out.push(format!(
-                "{pin} looks active low but has neither an overbar nor an inversion bubble"
-            ));
+        if !marked && is_active_low(&name, &positive) {
+            say(
+                codes::ACTIVE_LOW_UNMARKED,
+                format!(
+                    "{pin} looks active low but has neither an overbar nor an inversion bubble"
+                ),
+            );
         }
     }
     let pins = &spec.pins;
@@ -511,7 +631,10 @@ fn check_pins(spec: &SymbolSpec) -> Vec<String> {
         && matches!(spec.reference.trim(), "" | "U" | "IC")
         && pins.iter().all(|p| p.kind == PinKind::Passive)
     {
-        out.push("every pin is passive; rule checks need the types of the pin table".into());
+        out.push(Diagnostic::warning(
+            codes::ALL_PASSIVE,
+            "every pin is passive; rule checks need the types of the pin table",
+        ));
     }
     out
 }
@@ -524,17 +647,15 @@ fn is_supply(name: &str) -> bool {
     matches!(rail, "VCC" | "VDD" | "VBAT" | "VCCIO" | "VDDIO") || n == "V+"
 }
 
-/// Whether datasheets write active-low signals like this: `WP#`, `/CS`, `nRESET`, `RST_N`.
-fn is_active_low(name: &str, spec: &SymbolSpec) -> bool {
+/// Whether datasheets write active-low signals like this: `WP#`, `/CS`, `nRESET`, `RST_N`. `positive`
+/// has the names in lower case that end in `_p`.
+fn is_active_low(name: &str, positive: &HashSet<String>) -> bool {
     if name.ends_with('#') || name.starts_with(['/', '~']) {
         return true;
     }
     if let Some(base) = name.strip_suffix("_N").or_else(|| name.strip_suffix("_n")) {
         // The other half of a differential pair is no inversion.
-        return !spec.pins.iter().any(|p| {
-            let other = plain(p.label());
-            other.eq_ignore_ascii_case(&format!("{base}_P"))
-        });
+        return !positive.contains(&format!("{base}_p").to_ascii_lowercase());
     }
     let mut chars = name.chars();
     chars.next() == Some('n')
@@ -542,13 +663,17 @@ fn is_active_low(name: &str, spec: &SymbolSpec) -> bool {
         && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// Whether a name is that of a ground.
+/// Whether a name is that of a pin that goes to ground: a ground, the negative supply, or the exposed
+/// pad. A signal about one of them, such as `GND_SENSE` or `THERMAL_ALERT`, is none.
 fn is_ground(name: &str) -> bool {
-    let n = name.replace("~{", "").to_ascii_uppercase();
-    ["GND", "VSS", "VEE", "THERMAL", "GROUND"]
-        .iter()
-        .any(|g| n.contains(g))
-        || matches!(n.as_str(), "EP" | "EPAD" | "PAD" | "V-" | "PAD_EP")
+    let n = plain(name).to_ascii_uppercase();
+    let mut words = n
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty());
+    let pad = |w: &str| matches!(w, "EP" | "EPAD" | "PAD" | "THERMAL" | "EXPOSED");
+    n == "V-"
+        || nets::is_ground(&n.replace("VEE", "VSS"))
+        || words.clone().next().is_some() && words.all(pad)
 }
 
 /// The side a pin's function gives it.
@@ -612,13 +737,52 @@ fn by_function(spec: &SymbolSpec) -> Result<Vec<Sides<'_>>, Error> {
     Ok(units)
 }
 
+/// The pins of a spec by number and by name.
+struct PinIndex<'a> {
+    numbers: HashMap<&'a str, usize>,
+    names: HashMap<&'a str, Vec<usize>>,
+    /// By the name without overbars.
+    plain: HashMap<String, Vec<usize>>,
+}
+
+impl<'a> PinIndex<'a> {
+    fn new(pins: &'a [PinSpec]) -> Self {
+        let mut this = Self {
+            numbers: HashMap::new(),
+            names: HashMap::new(),
+            plain: HashMap::new(),
+        };
+        for (i, p) in pins.iter().enumerate() {
+            for n in &p.numbers {
+                this.numbers.entry(n).or_insert(i);
+            }
+            this.names.entry(p.label()).or_default().push(i);
+            this.plain.entry(plain(p.label())).or_default().push(i);
+        }
+        this
+    }
+
+    /// The pins of a name. `EN` also finds `~{EN}`, but not beside a pin that is just `EN`: `Q` and
+    /// `~{Q}` are two pins of a flip-flop.
+    fn called(&self, name: &str) -> &[usize] {
+        let found = self
+            .names
+            .get(name)
+            .or_else(|| self.plain.get(&plain(name)));
+        found.map_or(&[], Vec::as_slice)
+    }
+}
+
 /// Follows the spec's layouts; pins they leave out go where their function puts them.
-fn placed<'a>(spec: &'a SymbolSpec, warnings: &mut Vec<String>) -> Result<Vec<Sides<'a>>, Error> {
+fn placed<'a>(
+    spec: &'a SymbolSpec,
+    warnings: &mut Vec<Diagnostic>,
+) -> Result<Vec<Sides<'a>>, Error> {
+    let index = PinIndex::new(&spec.pins);
     let mut used = vec![false; spec.pins.len()];
     let mut units = Vec::new();
     // Entries that are the number of one pin and the name of another, with that other pin.
     let mut unclear: Vec<(&str, usize)> = Vec::new();
-    let labels: Vec<String> = spec.pins.iter().map(|p| plain(p.label())).collect();
     for layout in &spec.units {
         let mut sides = Sides::default();
         for (edge, entries) in [
@@ -635,38 +799,30 @@ fn placed<'a>(spec: &'a SymbolSpec, warnings: &mut Vec<String>) -> Result<Vec<Si
                 }
                 // A number wins over a name: names such as `1` exist on connectors, where the
                 // two agree.
-                let by_number = |p: &PinSpec| p.numbers.iter().any(|n| n == entry);
-                let taken = spec.pins.iter().find(|p| by_number(p));
-                let any_number = taken.is_some();
+                let taken = index.numbers.get(entry).copied();
+                let called = index.called(entry);
                 let mut hint = String::new();
-                let name = plain(entry);
-                let called = |(p, label): (&PinSpec, &String)| !by_number(p) && *label == name;
                 if let Some(taken) = taken
-                    && let Some(i) = spec.pins.iter().zip(&labels).position(called)
+                    && let Some(&i) = called.iter().find(|i| **i != taken)
                 {
-                    let other = &spec.pins[i];
                     unclear.push((entry, i));
                     hint = format!(
                         ": {entry} is the number of pin {}, so write {} for the pin called {entry}",
-                        taken.label(),
-                        other.numbers[0]
+                        spec.pins[taken].label(),
+                        spec.pins[i].numbers[0]
                     );
                 }
-                let mut found = false;
-                for (p, used) in spec.pins.iter().zip(&mut used) {
-                    if !(by_number(p) || !any_number && plain(p.label()) == plain(entry)) {
-                        continue;
-                    }
-                    if *used {
+                let found = taken.as_ref().map_or(called, std::slice::from_ref);
+                for &i in found {
+                    if used[i] {
                         return Err(Error::Invalid(format!(
                             "the layout places pin {entry} twice{hint}"
                         )));
                     }
-                    *used = true;
-                    found = true;
-                    sides.edge(edge).push(Some(p));
+                    used[i] = true;
+                    sides.edge(edge).push(Some(&spec.pins[i]));
                 }
-                if !found {
+                if found.is_empty() {
                     return Err(Error::Invalid(format!(
                         "the layout names pin {entry}, which is not in the pin list"
                     )));
@@ -678,10 +834,11 @@ fn placed<'a>(spec: &'a SymbolSpec, warnings: &mut Vec<String>) -> Result<Vec<Si
     // When the other pin has its own entry, the layout means the numbers.
     for (entry, i) in unclear.into_iter().filter(|(_, i)| !used[*i]) {
         let other = &spec.pins[i];
-        warnings.push(format!(
+        let message = format!(
             "the layout's {entry} was taken as a pin number; for the pin called {entry} write {}",
             other.numbers[0]
-        ));
+        );
+        warnings.push(about_pins(codes::AMBIGUOUS_NAME, message, &other.numbers));
     }
     let mut first = true;
     for (p, _) in spec.pins.iter().zip(&used).filter(|(_, used)| !**used) {
@@ -692,11 +849,12 @@ fn placed<'a>(spec: &'a SymbolSpec, warnings: &mut Vec<String>) -> Result<Vec<Si
         }
         first = false;
         side.push(Some(p));
-        warnings.push(format!(
+        let message = format!(
             "pin {} ({}) is not in the layout; it was added where its function puts it",
             p.numbers.join(", "),
             p.label()
-        ));
+        );
+        warnings.push(about_pins(codes::NOT_IN_LAYOUT, message, &p.numbers));
     }
     Ok(units)
 }
@@ -715,12 +873,9 @@ struct Body {
     value: Point,
 }
 
-/// Rounds up to whole grid steps.
-fn steps(v: Coord) -> Coord {
-    v.max(0).div_euclid(GRID) + Coord::from(v.max(0) % GRID != 0)
-}
-
-fn draw(sides: &Sides, length: Coord, designator: &str, value: &str) -> Body {
+fn draw(sides: &Sides, style: &Style, length: Coord, designator: &str, value: &str) -> Body {
+    let (pitch, text) = (style.pitch, style.text);
+    let steps = |v: Coord| style.steps(v);
     let trim = |side: &[Option<&PinSpec>]| -> usize {
         side.iter().rposition(Option::is_some).map_or(0, |i| i + 1)
     };
@@ -728,8 +883,8 @@ fn draw(sides: &Sides, length: Coord, designator: &str, value: &str) -> Body {
         side.iter()
             .flatten()
             .map(|p| {
-                let clock = if p.clock { TEXT } else { 0 };
-                NAME_OFFSET + clock + plain(p.label()).chars().count() as Coord * CHAR
+                let clock = if p.clock { text } else { 0 };
+                NAME_OFFSET + clock + plain(p.label()).chars().count() as Coord * style.char()
             })
             .max()
             .unwrap_or(0)
@@ -741,15 +896,15 @@ fn draw(sides: &Sides, length: Coord, designator: &str, value: &str) -> Body {
 
     // The names of top and bottom pins run into the body. Either they get a column between the
     // side names, or rows above and below them: whichever makes the smaller body.
-    let across = (columns - 1).max(0) * GRID;
-    let column = if columns > 0 { across + GRID } else { GRID };
+    let across = (columns - 1).max(0) * pitch;
+    let column = if columns > 0 { across + pitch } else { pitch };
     let beside = {
         let half = steps(left.max(right) + column / 2).max(2);
         let inner = if columns > 0 { steps(top + bottom) } else { 0 };
         (2 * half, 0, 0, (rows + 1).max(inner).max(2))
     };
     let above = {
-        let width = steps(left + right + GRID).max(columns + 1).max(4);
+        let width = steps(left + right + pitch).max(columns + 1).max(4);
         let (up, down) = (steps(top), steps(bottom));
         (width + width % 2, up, down, rows + 1 + up + down)
     };
@@ -760,28 +915,28 @@ fn draw(sides: &Sides, length: Coord, designator: &str, value: &str) -> Body {
     };
 
     // The body's top left corner; the middle of the symbol sits near the origin.
-    let x0 = -(width / 2) * GRID;
-    let y0 = height.div_euclid(2) * GRID;
-    let (x1, y1) = (x0 + width * GRID, y0 - height * GRID);
+    let x0 = -(width / 2) * pitch;
+    let y0 = height.div_euclid(2) * pitch;
+    let (x1, y1) = (x0 + width * pitch, y0 - height * pitch);
     let mut pins = Vec::new();
     let mut place = |side: &[Option<&PinSpec>], start: Point, step: Point, direction: f64| {
         for (i, p) in side.iter().enumerate() {
             if let Some(p) = p {
                 let i = i as Coord;
                 let at = Point::new(start.x + step.x * i, start.y + step.y * i);
-                stack(&mut pins, p, at, direction, length);
+                stack(&mut pins, p, at, direction, (length, text));
             }
         }
     };
-    let row = y0 - (up + 1) * GRID;
-    let down = Point::new(0, -GRID);
+    let row = y0 - (up + 1) * pitch;
+    let down = Point::new(0, -pitch);
     place(&sides.left, Point::new(x0 - length, row), down, 0.0);
     place(&sides.right, Point::new(x1 + length, row), down, 180.0);
     let along = |side: &[Option<&PinSpec>]| -> Coord {
         let n = (trim(side) as Coord - 1).max(0);
-        -(n / 2) * GRID
+        -(n / 2) * pitch
     };
-    let step = Point::new(GRID, 0);
+    let step = Point::new(pitch, 0);
     place(
         &sides.top,
         Point::new(along(&sides.top), y0 + length),
@@ -796,13 +951,13 @@ fn draw(sides: &Sides, length: Coord, designator: &str, value: &str) -> Body {
     );
 
     // The reference above the body and the value below it, clear of the pins there.
-    let beside_pins = |side: &[Option<&PinSpec>], text: &str| -> Coord {
+    let beside_pins = |side: &[Option<&PinSpec>], label: &str| -> Coord {
         // Altium's default font is larger than the pin names.
-        let room = text.chars().count() as Coord * CHAR * 4 / 3;
+        let room = label.chars().count() as Coord * style.char() * 4 / 3;
         if trim(side) == 0 || along(side) - x0 >= room {
             x0
         } else {
-            along(side) + trim(side) as Coord * GRID - GRID / 2
+            along(side) + trim(side) as Coord * pitch - pitch / 2
         }
     };
     Body {
@@ -819,8 +974,8 @@ fn draw(sides: &Sides, length: Coord, designator: &str, value: &str) -> Body {
             fill: Fill::Background,
         }],
         pins,
-        reference: Point::new(beside_pins(&sides.top, designator), y0 + TEXT / 2),
-        value: Point::new(beside_pins(&sides.bottom, value), y1 - TEXT / 2),
+        reference: Point::new(beside_pins(&sides.top, designator), y0 + text / 2),
+        value: Point::new(beside_pins(&sides.bottom, value), y1 - text / 2),
     }
 }
 
@@ -841,7 +996,13 @@ pub(crate) fn electrical(kind: PinKind) -> PinElectrical {
 }
 
 /// Adds the pins of `p` at one place: the first shown, the others hidden under it.
-fn stack(out: &mut Vec<Pin>, p: &PinSpec, position: Point, direction: f64, length: Coord) {
+fn stack(
+    out: &mut Vec<Pin>,
+    p: &PinSpec,
+    position: Point,
+    direction: f64,
+    (length, text): (Coord, Coord),
+) {
     let electrical = electrical(p.kind);
     let decoration = match (p.inverted, p.clock) {
         (false, false) => PinDecoration::Line,
@@ -869,44 +1030,24 @@ fn stack(out: &mut Vec<Pin>, p: &PinSpec, position: Point, direction: f64, lengt
                 electrical
             },
             decoration,
-            hidden: i > 0,
+            hidden: i > 0 || p.hidden,
+            hidden_net: p.hidden_net.clone(),
+            pad_numbers: pad_numbers(number.trim(), &p.pads),
             show_name: true,
             show_number: true,
             name_offset: NAME_OFFSET,
-            name_size: TEXT,
-            number_size: TEXT,
+            name_size: text,
+            number_size: text,
             ..Pin::default()
         });
     }
 }
 
-/// Differences between a symbol's pins and a footprint's pads: each is a mistake in one of the
-/// two, or a mechanical pad.
-pub fn compare_pads(spec: &SymbolSpec, footprint: &Board) -> Vec<String> {
-    let pins: BTreeSet<&str> = spec
-        .pins
-        .iter()
-        .flat_map(|p| p.numbers.iter().map(|n| n.trim()))
-        .collect();
-    let pads: BTreeSet<&str> = footprint
-        .pads
-        .iter()
-        .map(|p| p.number.as_str())
-        .filter(|n| !n.is_empty())
-        .collect();
-    let list = |a: &BTreeSet<&str>, b: &BTreeSet<&str>| {
-        a.difference(b).copied().collect::<Vec<_>>().join(", ")
-    };
-    let mut out = Vec::new();
-    let missing = list(&pins, &pads);
-    if !missing.is_empty() {
-        out.push(format!("the footprint has no pad for pin {missing}"));
-    }
-    let extra = list(&pads, &pins);
-    if !extra.is_empty() {
-        out.push(format!("the symbol has no pin for pad {extra}"));
-    }
-    out
+/// The pads of a pin as the model has them: none when they are just its number.
+pub(crate) fn pad_numbers(number: &str, pads: &[String]) -> Vec<String> {
+    let pads = pads.iter().map(|n| n.trim()).filter(|n| !n.is_empty());
+    let pads: Vec<String> = pads.map(str::to_owned).collect();
+    if pads == [number] { Vec::new() } else { pads }
 }
 
 #[cfg(test)]
@@ -945,7 +1086,7 @@ mod tests {
     fn mechanical_part_has_a_body_but_no_connections() {
         let spec = SymbolSpec::from_toml("name = 'Spacer'\nreference = 'MP'\npins = []").unwrap();
         let built = build(&spec).unwrap();
-        assert_eq!(built.warnings, Vec::<String>::new());
+        assert_eq!(built.warnings, []);
         assert_eq!(built.symbol.pins, []);
         assert_eq!(built.symbol.graphics.len(), 1);
         assert_eq!(built.symbol.fields[0].text.text, "MP");
@@ -993,7 +1134,11 @@ mod tests {
         assert_eq!(at(&s, "3").position.y - at(&s, "2").position.y, 2 * GRID);
         assert!((at(&s, "5").direction - 180.0).abs() < f64::EPSILON);
         assert_eq!(s.warnings.len(), 1);
-        assert!(s.warnings[0].contains("pin 6 (NC)"), "{:?}", s.warnings);
+        assert!(
+            s.warnings[0].message.contains("pin 6 (NC)"),
+            "{:?}",
+            s.warnings
+        );
         spec.units[0].top.push("IN".into());
         assert!(build(&spec).is_err(), "placed twice");
         spec.units[0].top[0] = "RESET".into();
@@ -1069,7 +1214,7 @@ mod tests {
         good("PGND", PinKind::Passive);
         let bad = |name: &str, kind, what: &str| {
             let w = warnings(vec![pin("1", name, kind)]);
-            assert!(w.len() == 1 && w[0].contains(what), "{name}: {w:?}");
+            assert!(w.len() == 1 && w[0].message.contains(what), "{name}: {w:?}");
         };
         for name in ["WP#", "/CS", "nRESET", "RST_N"] {
             bad(name, PinKind::Input, "active low");
@@ -1090,7 +1235,7 @@ mod tests {
         assert!(made.warnings.is_empty(), "{:?}", made.warnings);
         assert_eq!(made.symbol.pins[0].decoration, PinDecoration::Inverted);
         let pair = ["D_P", "D_N"].map(|n| pin(n, n, PinKind::Bidirectional));
-        assert_eq!(warnings(pair.into()), Vec::<String>::new());
+        assert_eq!(warnings(pair.into()), []);
         let missing = r#"{"name":"A","pins":[{"numbers":["1"],"name":"IN"}]}"#;
         assert!(SymbolSpec::from_json(missing).is_err(), "no type");
     }
@@ -1113,7 +1258,10 @@ mod tests {
                 ..part()
             };
             let w = build(&spec).unwrap().warnings;
-            assert!(w.len() == 1 && w[0].contains("leave the name out"), "{w:?}");
+            assert!(
+                w.len() == 1 && w[0].message.contains("leave the name out"),
+                "{w:?}"
+            );
         }
     }
 

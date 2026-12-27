@@ -7,11 +7,12 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/FlamboyantEngineer/schematic-tools-rust"
 
 [workspace.dependencies]
 # Cargo cannot fetch git dependencies from SHA-256 repositories, so the ecosystem crates are
 # used from sibling checkouts (CI clones them next to this repository).
-ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model", version = "0.1.0", default-features = false }
+ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model", version = "0.1.0", default-features = false, features = ["serde"] }
 schematic-tools = { path = "crates/schematic-tools", version = "0.1.0" }
 kicad-tools = { path = "../kicad-tools-rust", version = "0.1.0" }
 altium-tools = { path = "../altium-tools-rust", version = "0.1.0" }

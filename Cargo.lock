@@ -26,6 +26,9 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 [[package]]
 name = "ecad-model"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "equivalent"
@@ -156,6 +159,7 @@ name = "schematic-tools"
 version = "0.1.0"
 dependencies = [
  "ecad-model",
+ "kicad-tools",
  "serde",
  "serde_json",
  "toml",
@@ -169,6 +173,8 @@ dependencies = [
  "ecad-model",
  "kicad-tools",
  "schematic-tools",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

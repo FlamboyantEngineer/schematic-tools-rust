@@ -3,12 +3,13 @@
 //! IBIS describes input and output buffers for signal integrity, not what a part does, so it
 //! is read to understand it and to check a pin table, and is not attached to a symbol.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::Error;
 
 /// An IBIS file.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Ibis {
     /// IBIS version.
     pub version: String,
@@ -16,10 +17,24 @@ pub struct Ibis {
     pub components: Vec<IbisComponent>,
     /// Buffer models.
     pub models: Vec<IbisModel>,
+    /// Model selectors: the pins that name one can have any of several buffers.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub selectors: Vec<IbisSelector>,
+}
+
+/// A choice of buffers for a pin that software sets up, such as the drive strength.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IbisSelector {
+    /// Name.
+    pub name: String,
+    /// The names of its models, the usual one first.
+    pub models: Vec<String>,
 }
 
 /// A component of an [`Ibis`] file.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct IbisComponent {
     /// Name.
     pub name: String,
@@ -30,18 +45,21 @@ pub struct IbisComponent {
 }
 
 /// A pin of an [`IbisComponent`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct IbisPin {
     /// Pin number.
     pub number: String,
     /// Signal name.
     pub name: String,
-    /// The buffer model or model selector, or `POWER`, `GND` or `NC`.
+    /// The buffer model or model selector, or `POWER`, `GND` or `NC`. [`Ibis::buffers`] finds the
+    /// models.
     pub model: String,
 }
 
 /// A buffer.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct IbisModel {
     /// Name.
     pub name: String,
@@ -86,6 +104,10 @@ impl Ibis {
                         name: value,
                         ..IbisModel::default()
                     }),
+                    "model selector" => out.selectors.push(IbisSelector {
+                        name: value,
+                        ..IbisSelector::default()
+                    }),
                     "voltage range" => {
                         if let Some(m) = out.models.last_mut() {
                             m.voltage = value.split_whitespace().map(str::to_owned).collect();
@@ -106,6 +128,11 @@ impl Ibis {
                         });
                     }
                 }
+                ("model selector", [model, ..]) => {
+                    if let Some(s) = out.selectors.last_mut() {
+                        s.models.push((*model).to_owned());
+                    }
+                }
                 ("model", [key, value, ..]) => {
                     if let Some(m) = out.models.last_mut() {
                         if key.eq_ignore_ascii_case("Model_type") {
@@ -122,6 +149,17 @@ impl Ibis {
             return Err(Error::Parse("this is not an IBIS file".to_owned()));
         }
         Ok(out)
+    }
+
+    /// The buffers a pin can have: its model, or those of its model selector. None for a supply and a
+    /// pin that is not connected. IBIS tells names apart by case.
+    pub fn buffers(&self, pin: &IbisPin) -> impl Iterator<Item = &IbisModel> {
+        let selector = self.selectors.iter().find(|s| s.name == pin.model);
+        let names = selector.map_or(std::slice::from_ref(&pin.model), |s| &s.models[..]);
+        let names = names.to_vec();
+        names
+            .into_iter()
+            .filter_map(|name| self.models.iter().find(|m| m.name == name))
     }
 }
 
