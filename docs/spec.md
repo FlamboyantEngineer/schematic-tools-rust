@@ -1,6 +1,6 @@
 # Specification
 
-What the crate promises. Field by field reference: `python ../pcb-dev.py schematic doc --open -p schematic-tools`.
+What the crate promises. Field by field reference: `cargo doc --locked --no-deps --open -p schematic-tools`.
 
 ## Symbol spec
 

@@ -17,16 +17,24 @@ schtool models vendor.lib --extract AMP1  # one model with everything it needs
 schtool models models/* --json --strict   # the same as data, and exit code 1 when one cannot simulate
 ```
 
-The [specification](docs/spec.md) lists the input and the rules. `python ../pcb-dev.py schematic doc --open -p
+The [specification](docs/spec.md) lists the input and the rules. `cargo doc --locked --no-deps --open -p
 schematic-tools` has the API.
 
 ## Install
 
-The library is not on crates.io. Check it out next to
-[pcb-viewer-rust](https://github.com/FlamboyantEngineer/pcb-viewer-rust), which holds `ecad-model`,
-[kicad-tools-rust](https://github.com/FlamboyantEngineer/kicad-tools-rust),
-[altium-tools-rust](https://github.com/FlamboyantEngineer/altium-tools-rust) and
-[rusty-components](https://github.com/FlamboyantEngineer/rusty-components):
+The library is not on crates.io. Clone it next to the libraries that it uses, and build it:
+
+```sh
+for repo in pcb-viewer-rust kicad-tools-rust altium-tools-rust schematic-tools-rust; do
+  git clone https://github.com/FlamboyantEngineer/$repo
+done
+cd schematic-tools-rust
+cargo build --locked
+```
+
+[pcb-viewer-rust](https://github.com/FlamboyantEngineer/pcb-viewer-rust) holds `ecad-model`, and
+[kicad-tools-rust](https://github.com/FlamboyantEngineer/kicad-tools-rust) and
+[altium-tools-rust](https://github.com/FlamboyantEngineer/altium-tools-rust) write the libraries. In a project beside them:
 
 ```toml
 [dependencies]
@@ -138,33 +146,18 @@ buffers for signal integrity and are not attached to symbols.
 
 ## Building
 
-Use Python 3.11+ and check `python ../pcb-dev.py --help` for `schematic` before local builds.
-With v2.2, local development and tests reuse shared incremental outputs.
-Use `python ../pcb-dev.py schematic --full-debug test` when debugging.
-Inspect storage with `python ../pcb-dev.py storage`. For CI or standalone work with the sibling
-viewer available, replace `python ../pcb-dev.py schematic` with `python scripts/clean-build.py`
-and pass `--locked` to each stage. This explicitly cleans the private target once per
-invocation. Chain stages with `:::` to reuse intermediates. See [AGENTS.md](AGENTS.md).
-
-Use `python ../pcb-dev.py schematic --preview check` to inspect the shared path
-without creating a local target. Run `python ../pcb-dev.py schematic test -p schtool`
-to check both library formats. Each CLI test writes to a new directory. With
-the viewer fixture manager the directory is inside a marked run in this checkout.
-The next managed test can recover recognized files left by an interrupted run
-after checking the lease. An older standalone runner uses a fresh temporary
-directory per test. Leave unfamiliar files and previous exports alone.
-
-Clone [pcb-viewer-rust](https://github.com/FlamboyantEngineer/pcb-viewer-rust),
-[kicad-tools-rust](https://github.com/FlamboyantEngineer/kicad-tools-rust),
-[altium-tools-rust](https://github.com/FlamboyantEngineer/altium-tools-rust) and
-[rusty-components](https://github.com/FlamboyantEngineer/rusty-components) (`dev` branches) beside
-this repository.
+With the checkouts of [Install](#install) beside this one, plain Cargo is all it takes:
 
 ```sh
-cargo fmt --all --check
-python ../pcb-dev.py schematic clippy --locked --all-targets -- -D warnings
-python ../pcb-dev.py schematic test --locked
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo fmt --check
 ```
+
+CI builds through `python3 scripts/clean-build.py`, which starts each build with a clean `target`, needs Python 3.11 or
+newer and takes the same commands without `cargo`, with `:::` between stages that share one cleanup.
+
+`cargo test --locked -p schtool` checks both library formats. Each test of the program writes to a new directory.
 
 ## License
 
