@@ -290,25 +290,19 @@ fn run_symbol(args: &[String]) -> Result<(), Stop> {
             }
         }
         if let Some(lib) = &kicad {
-            use kicad_tools::library::put_symbol_with_report;
-            let written = put_symbol_with_report(kicad_text.as_deref(), &drawn.symbol, replace)
+            use kicad_tools::library::put_symbol;
+            let written = put_symbol(kicad_text.as_deref(), &drawn.symbol, replace)
                 .map_err(|e| format!("{}: {e}", lib.display()))?;
-            for lost in &written.left_out {
-                eprintln!("schtool: KiCad: not in the library: {lost}");
+            for d in &written.diagnostics {
+                eprintln!("schtool: KiCad: {}", d.message);
             }
             kicad_text = Some(written.text);
             done.push(format!("{name} added to {}\n", lib.display()));
         }
         if let Some(lib) = &altium {
-            use altium_tools::write;
-            let written = match &altium_bytes {
-                Some(old) => write::add_symbol(old, &drawn.symbol, replace)
-                    .map_err(|e| format!("{}: {e}", lib.display()))?,
-                None => write::schlib(
-                    std::slice::from_ref(&drawn.symbol),
-                    &write::SymbolLibraryOptions::default(),
-                ),
-            };
+            use altium_tools::library::put_symbol;
+            let written = put_symbol(altium_bytes.as_deref(), &drawn.symbol, replace)
+                .map_err(|e| format!("{}: {e}", lib.display()))?;
             for d in &written.diagnostics {
                 eprintln!("schtool: Altium: {}", d.message);
             }

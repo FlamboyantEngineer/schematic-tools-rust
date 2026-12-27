@@ -14,7 +14,11 @@ impl File {
     fn both(s: &SchSymbol) -> [Self; 2] {
         let options = altium_tools::write::SymbolLibraryOptions::default();
         [
-            Self::Kicad(kicad_tools::library::put_symbol(None, s, false).unwrap()),
+            Self::Kicad(
+                kicad_tools::library::put_symbol(None, s, false)
+                    .unwrap()
+                    .text,
+            ),
             Self::Altium(altium_tools::write::schlib(std::slice::from_ref(s), &options).bytes),
         ]
     }
@@ -37,11 +41,13 @@ impl File {
     fn with(&self, before: &SchSymbol, after: &SchSymbol) -> Self {
         let name = &before.lib_id;
         match self {
-            Self::Kicad(text) => {
-                Self::Kicad(kicad_tools::library::update_symbol(text, name, after).unwrap())
-            }
+            Self::Kicad(text) => Self::Kicad(
+                kicad_tools::library::update_symbol(text, name, after)
+                    .unwrap()
+                    .text,
+            ),
             Self::Altium(bytes) => {
-                let new = altium_tools::write::update_symbol(bytes, name, after);
+                let new = altium_tools::library::update_symbol(bytes, name, after);
                 Self::Altium(new.unwrap().bytes)
             }
         }
