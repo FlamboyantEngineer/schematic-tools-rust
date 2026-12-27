@@ -146,21 +146,11 @@ impl Simulation {
                 missing.join(", ")
             )));
         }
-        let mut connected = BTreeMap::new();
-        for node in &out.nodes {
-            if let Some(pin) = &node.pin
-                && let Some(other) = connected.insert(pin, &node.name)
-            {
-                return Err(Error::Invalid(format!(
-                    "simulation: nodes {other} and {} both go to pin {pin}",
-                    node.name
-                )));
-            }
-        }
+        let connected = connected_pins(&out.nodes)?;
         let open: Vec<String> = spec
             .pins
             .iter()
-            .filter(|p| !p.numbers.iter().any(|n| connected.contains_key(n)))
+            .filter(|p| !p.numbers.iter().any(|n| connected.contains_key(n.as_str())))
             .map(|p| format!("{} ({})", p.numbers.join(", "), p.label()))
             .collect();
         if !open.is_empty() {
@@ -316,6 +306,22 @@ impl Simulation {
             text: library.text().to_owned(),
         })
     }
+}
+
+/// Units may share a pin, but two model nodes must not share its number.
+pub(crate) fn connected_pins(nodes: &[SimNode]) -> Result<BTreeMap<&str, &str>, Error> {
+    let mut connected = BTreeMap::new();
+    for node in nodes {
+        if let Some(pin) = node.pin.as_deref()
+            && let Some(other) = connected.insert(pin, node.name.as_str())
+        {
+            return Err(Error::Invalid(format!(
+                "simulation: nodes {other} and {} both go to pin {pin}",
+                node.name
+            )));
+        }
+    }
+    Ok(connected)
 }
 
 /// The number of the pin given by number or name. On a grid array, one pin's name can be

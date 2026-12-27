@@ -54,6 +54,7 @@ description from `SchSymbol::description` of `ecad-model`; an empty one or `~` d
   pins; then each pin has only its own number.
 - Simulation nodes follow their pins when numbers change, including swaps. Removing a connected
   pin requires a new simulation mapping in the same edit, even if another pin takes that number.
+  The edit must not connect two nodes to one number, even on different units.
 - A pin that is named by its number is named by the new one; an empty name gives the number.
 - A hidden pin does not become a power input: it gets passive, with a warning.
 - `add_pins` and a new `side` use the next free place on that side, or `at` in millimetres. At a

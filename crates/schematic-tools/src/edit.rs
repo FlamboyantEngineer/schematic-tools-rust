@@ -459,6 +459,9 @@ pub fn apply(before: &SchSymbol, edit: &SymbolEdit) -> Result<(SchSymbol, Vec<St
                 number.clone_into(pin);
             }
         }
+        if !renumbered.is_empty() {
+            simulation::connected_pins(&model.nodes)?;
+        }
     }
     if s == *before {
         return invalid("the edit changes nothing");

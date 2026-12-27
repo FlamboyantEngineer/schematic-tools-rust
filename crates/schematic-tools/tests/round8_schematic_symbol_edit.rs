@@ -201,6 +201,34 @@ fn a_model_follows_pin_swaps_and_needs_a_new_mapping_for_removed_pins() {
 }
 
 #[test]
+fn units_cannot_share_a_pin_if_it_would_join_model_nodes() {
+    let mut part = spec(
+        r#"
+        name = "PAIR"
+        pins = [
+            { numbers = ["1"], name = "A", kind = "input", unit = 1 },
+            { numbers = ["2"], name = "A", kind = "input", unit = 2 },
+        ]
+    "#,
+    );
+    let merge = pins(vec![PinEdit {
+        new_number: Some("1".into()),
+        ..change("2")
+    }]);
+    let plain = build(&part).unwrap().symbol;
+    assert!(apply(&plain, &merge).is_ok());
+    part.simulation = Some(Simulation {
+        model: "M".into(),
+        text: ".subckt M a b\nR1 a b 1\n.ends".into(),
+        pins: [("a".into(), "1".into()), ("b".into(), "2".into())].into(),
+        ..Simulation::default()
+    });
+    let connected = build(&part).unwrap().symbol;
+    let error = apply(&connected, &merge).unwrap_err().to_string();
+    assert!(error.contains("both go to pin 1"), "{error}");
+}
+
+#[test]
 fn a_pin_named_by_its_number_stays_so() {
     let s = made(CONNECTOR);
     let name = |number: Option<&str>, name: Option<&str>| {
