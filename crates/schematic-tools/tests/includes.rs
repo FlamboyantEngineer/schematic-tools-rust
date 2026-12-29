@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use schematic_tools::codes;
 use schematic_tools::simulation::Simulation;
-use schematic_tools::spice::Library;
+use schematic_tools::spice::{Encoding, Library};
 
 const TOP: &str = "* Top\n.include \"sub/core.lib\"\n.subckt A P N\nX1 P N CORE\n.ends\n";
 const CORE: &str = ".lib 'more.lib' tt\n.subckt CORE P N\nM1 P N N N MX\n.ends\n";
@@ -22,6 +22,59 @@ fn files(of: &[(&'static str, &str)]) -> Files {
 fn read(top: &str, files: &Files) -> Result<Library, String> {
     let mut open = |name: &str| files.get(name).map(|text| text.clone().into_bytes());
     Library::read_with(top.as_bytes(), &mut open).map_err(|e| e.to_string())
+}
+
+#[test]
+fn opening_without_includes_preserves_the_source_and_diagnostics() {
+    for encoding in [
+        Encoding::Utf8,
+        Encoding::Utf16Le,
+        Encoding::Utf16Be,
+        Encoding::Windows1252,
+    ] {
+        for mark in ["", "\u{feff}"] {
+            if encoding == Encoding::Windows1252 && !mark.is_empty() {
+                continue;
+            }
+            let text = format!("{mark}* Café\r\n.subckt X A K\r\nC1 A K 10µ\r\n.ends\r\n");
+            let bytes = encoding.encode(&text).unwrap();
+            let plain = Library::read(&bytes).unwrap();
+            let library = Library::read_with(&bytes, &mut |_| None).unwrap();
+            assert_eq!(library.encoding(), encoding);
+            assert_eq!(library.to_bytes().unwrap(), bytes);
+            assert_eq!(library.text(), text);
+            assert_eq!(library.report(None).unwrap(), plain.report(None).unwrap());
+        }
+    }
+}
+
+#[test]
+fn nested_files_are_decoded_independently_and_joined_as_utf8() {
+    let top = "\u{feff}* Top\r\n.InClUdE core.lib\r\n";
+    let core = "* Café\r.INC more.lib\r";
+    let model = ".model DX D(IS=1µ)";
+    let mut open = |path: &str| match path {
+        "core.lib" => Some(Encoding::Windows1252.encode(core).unwrap()),
+        "more.lib" => Some(Encoding::Utf16Be.encode(model).unwrap()),
+        _ => None,
+    };
+    let bytes = Encoding::Utf16Le.encode(top).unwrap();
+    let library = Library::read_with(&bytes, &mut open).unwrap();
+    let expected = format!("* Top\n* Café\n{model}\n");
+    assert_eq!(library.encoding(), Encoding::Utf8);
+    assert_eq!(library.to_bytes().unwrap(), expected.as_bytes());
+    assert_eq!(library.model("DX").unwrap().params[0].1, "1µ");
+}
+
+#[test]
+fn damaged_marked_text_is_recovered_but_binary_text_is_rejected() {
+    let mut bytes = Encoding::Utf16Le.encode("\u{feff}.model DX D\n* ").unwrap();
+    bytes.push(b'x');
+    let library = Library::read_with(&bytes, &mut |_| None).unwrap();
+    assert_eq!(library.text(), ".model DX D\n* \u{fffd}");
+    assert!(library.model("DX").is_some());
+    let binary = "\u{feff}<Binary File>".as_bytes();
+    assert!(Library::read_with(binary, &mut |_| None).is_err());
 }
 
 #[test]

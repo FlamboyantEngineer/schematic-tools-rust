@@ -27,6 +27,19 @@ pub struct PadMap {
 /// [`pad_numbers`](ecad_model::schematic::Pin::pad_numbers). Holes without copper and pads without a number
 /// do not count.
 pub fn pad_map(symbol: &SchSymbol, footprint: &Board) -> PadMap {
+    let pads = footprint
+        .pads
+        .iter()
+        .filter(|p| p.kind != PadKind::NonPlated);
+    pad_map_for_numbers(symbol, pads.map(|p| p.number.as_str()))
+}
+
+/// Checks the symbol as in [`pad_map`] when only the numbers of the lands are needed.
+/// Omit non-plated holes. Surrounding spaces, blank numbers and repeated lands do not count.
+pub fn pad_map_for_numbers<'a>(
+    symbol: &SchSymbol,
+    numbers: impl IntoIterator<Item = &'a str>,
+) -> PadMap {
     let mut wanted: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let others = symbol.other_units.iter().flat_map(|u| &u.pins);
     for pin in symbol.pins.iter().chain(others) {
@@ -39,12 +52,9 @@ pub fn pad_map(symbol: &SchSymbol, footprint: &Board) -> PadMap {
             wanted.entry(pad).or_default().insert(&pin.number);
         }
     }
-    let pads = footprint
-        .pads
-        .iter()
-        .filter(|p| p.kind != PadKind::NonPlated);
-    let pads: BTreeSet<&str> = pads
-        .map(|p| p.number.trim())
+    let pads: BTreeSet<&str> = numbers
+        .into_iter()
+        .map(str::trim)
         .filter(|n| !n.is_empty())
         .collect();
     let owned = |n: &&str| (*n).to_owned();

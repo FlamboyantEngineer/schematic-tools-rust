@@ -56,6 +56,8 @@ checked by what `edit::describe` gives.
 `pads::pad_map` compares the pads that the pins of all units go to with the pads of a footprint, both as
 a library reader gives them. It lists pins without a pad, pads without a pin and pads that pins of
 different numbers go to. Holes without copper and pads without a number do not count.
+`pads::pad_map_for_numbers` makes the same comparison with the land numbers alone. The caller
+leaves out non-plated holes. Both functions trim the numbers and count repeated lands once.
 
 ## Notes and errors
 
