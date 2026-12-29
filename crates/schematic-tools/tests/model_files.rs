@@ -82,6 +82,10 @@ fn a_model_is_taken_from_a_file_in_any_encoding() {
         .map(|c| u8::try_from(u32::from(c)).unwrap())
         .collect();
     for file in [wide, latin, text.as_bytes().to_vec()] {
+        let ModelFile::Spice(library) = ModelFile::read(&file).unwrap() else {
+            panic!("a SPICE file");
+        };
+        assert_eq!(library.to_bytes().unwrap(), file);
         let mut simulation = Simulation {
             model: "f".into(),
             file: "parts.lib".into(),

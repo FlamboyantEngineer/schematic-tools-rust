@@ -4,7 +4,7 @@ use ecad_model::board::{Board, Pad, PadKind};
 use ecad_model::geometry::{Coord, Shape, mm};
 use ecad_model::schematic::{Pin, PinElectrical, SchSymbol};
 use schematic_tools::edit::{self, SymbolEdit};
-use schematic_tools::pads::{PadMap, pad_map};
+use schematic_tools::pads::{PadMap, pad_map, pad_map_for_numbers};
 use schematic_tools::symbol::{PinKind, PinSpec, Style, SymbolSpec, build, build_with, check};
 use schematic_tools::{Error, codes};
 use serde_json::{Value, json};
@@ -257,6 +257,10 @@ fn a_symbol_of_two_units_is_compared_with_a_footprint() {
     );
     assert_eq!(map.pins_without_pad, ["17", "9"]);
     assert_eq!(map.pads_without_pin, ["MP"]);
+    assert_eq!(
+        map,
+        pad_map_for_numbers(&s, [" 1", "2", "8", "MP ", "8", " ", ""])
+    );
     let notes = map.diagnostics();
     let found: Vec<_> = notes.iter().map(|n| (&n.code[..], &n.items[..])).collect();
     assert_eq!(
@@ -278,7 +282,9 @@ fn a_pad_of_two_pins_is_named() {
     let mut s = gate();
     s.pins[1].pads = vec!["2".to_owned(), "3".to_owned()];
     let s = build(&s).unwrap().symbol;
-    let map = pad_map(&s, &board(&["1", "2", "3", "7"].map(|n| (n, PadKind::Smd))));
+    let numbers = ["1", "2", "3", "7"];
+    let map = pad_map(&s, &board(&numbers.map(|n| (n, PadKind::Smd))));
+    assert_eq!(map, pad_map_for_numbers(&s, numbers));
     assert_eq!(map.shared, ["3"]);
     assert!(!map.fits());
 }

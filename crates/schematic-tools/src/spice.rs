@@ -10,6 +10,7 @@
 //! [`Library::read`] and [`Library::to_bytes`] keep the encoding of a file;
 //! [`decode_text`](crate::decode_text) is for callers that only want its text.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::slice::from_ref;
@@ -115,37 +116,42 @@ const WINDOWS_1252: [char; 32] = [
 ];
 
 impl Encoding {
+    pub(crate) fn marked(bytes: &[u8]) -> bool {
+        matches!(
+            bytes,
+            [0xff, 0xfe, ..] | [0xfe, 0xff, ..] | [0xef, 0xbb, 0xbf, ..]
+        )
+    }
+
     /// The encoding of a file. UTF-16 is known by its mark, or by two leading ASCII characters.
     pub fn of(bytes: &[u8]) -> Self {
+        Self::unicode(bytes).map_or(Self::Windows1252, |(_, encoding)| encoding)
+    }
+
+    fn unicode(bytes: &[u8]) -> Option<(Cow<'_, str>, Self)> {
         let wide = match bytes {
             [0xff, 0xfe, ..] | [1..=255, 0, 1..=255, 0, ..] => Some(Self::Utf16Le),
             [0xfe, 0xff, ..] | [0, 1..=255, 0, 1..=255, ..] => Some(Self::Utf16Be),
             _ => None,
         };
-        match wide {
-            Some(wide) if utf16(bytes, wide == Self::Utf16Le).is_some() => wide,
-            _ if std::str::from_utf8(bytes).is_ok() => Self::Utf8,
-            _ => Self::Windows1252,
+        if let Some(wide) = wide
+            && let Some(text) = utf16(bytes, wide == Self::Utf16Le)
+        {
+            return Some((Cow::Owned(text), wide));
         }
+        Some((Cow::Borrowed(std::str::from_utf8(bytes).ok()?), Self::Utf8))
     }
 
     /// The text of a file, its encoding, and with the byte-order mark if there is one.
     pub(crate) fn read(bytes: &[u8]) -> (String, Self) {
-        let this = Self::of(bytes);
-        let text = match this {
-            Self::Utf8 => std::str::from_utf8(bytes).ok().map(str::to_owned),
-            Self::Utf16Le => utf16(bytes, true),
-            Self::Utf16Be => utf16(bytes, false),
-            Self::Windows1252 => None,
+        if let Some((text, encoding)) = Self::unicode(bytes) {
+            return (text.into_owned(), encoding);
+        }
+        let char = |b: &u8| match b {
+            0x80..=0x9f => WINDOWS_1252[usize::from(b - 0x80)],
+            b => char::from(*b),
         };
-        let text = text.unwrap_or_else(|| {
-            let char = |b: &u8| match b {
-                0x80..=0x9f => WINDOWS_1252[usize::from(b - 0x80)],
-                b => char::from(*b),
-            };
-            bytes.iter().map(char).collect()
-        });
-        (text, this)
+        (bytes.iter().map(char).collect(), Self::Windows1252)
     }
 
     /// The bytes of `text` in this encoding.
@@ -176,6 +182,9 @@ impl Encoding {
 /// UTF-16 as text, or `None` when it is not valid.
 fn utf16(bytes: &[u8], little: bool) -> Option<String> {
     let (units, rest) = bytes.as_chunks::<2>();
+    if !rest.is_empty() {
+        return None;
+    }
     let unit = |b: &[u8; 2]| {
         if little {
             u16::from_le_bytes(*b)
@@ -183,8 +192,9 @@ fn utf16(bytes: &[u8], little: bool) -> Option<String> {
             u16::from_be_bytes(*b)
         }
     };
-    let text = char::decode_utf16(units.iter().map(unit)).collect::<Result<_, _>>();
-    text.ok().filter(|_| rest.is_empty())
+    char::decode_utf16(units.iter().map(unit))
+        .collect::<Result<_, _>>()
+        .ok()
 }
 
 /// Through how many levels of nested subcircuits a missing name is passed up, besides to the
@@ -504,16 +514,20 @@ impl Library {
     /// # Errors
     /// When the file is binary. [`Self::check`] reports encryption markers and syntax errors.
     pub fn parse(text: &str) -> Result<Self, Error> {
-        let start = text.get(..text.floor_char_boundary(4096)).unwrap_or(text);
+        Self::from_text(Cow::Borrowed(text), Encoding::Utf8)
+    }
+
+    pub(crate) fn from_text(text: Cow<'_, str>, encoding: Encoding) -> Result<Self, Error> {
+        let start = text.get(..text.floor_char_boundary(4096)).unwrap_or(&text);
         if start.contains('\0') || start.starts_with("<Binary File>") {
             return Err(Error::Parse(
                 "this is a binary file, not SPICE text".to_owned(),
             ));
         }
         let mut library = Self {
-            text: text.to_owned(),
-            encoding: Encoding::Utf8,
-            ranges: line_ranges(text),
+            ranges: line_ranges(&text),
+            text: text.into_owned(),
+            encoding,
             lines: Vec::new(),
             models: Vec::new(),
             scopes: Vec::new(),
@@ -533,10 +547,7 @@ impl Library {
     /// As [`Self::parse`].
     pub fn read(bytes: &[u8]) -> Result<Self, Error> {
         let (text, encoding) = Encoding::read(bytes);
-        Ok(Self {
-            encoding,
-            ..Self::parse(&text)?
-        })
+        Self::from_text(Cow::Owned(text), encoding)
     }
 
     /// The file in the encoding it was read in. Bytes that no edit touched are as they were.
@@ -571,10 +582,13 @@ impl Library {
 
     /// Files it includes: `.include`, and `.lib` with a file name. [`Self::read_with`] reads them too.
     pub fn includes(&self) -> Vec<String> {
-        let words = self.lines.iter().map(Line::words);
-        words
-            .filter_map(|words| Some(included(&words)?.0.to_owned()))
-            .collect()
+        self.include_paths().map(str::to_owned).collect()
+    }
+
+    fn include_paths(&self) -> impl Iterator<Item = &str> {
+        self.lines
+            .iter()
+            .filter_map(|line| Some(included(&line.words())?.0))
     }
 
     fn raw(&self, line: usize) -> &str {
@@ -1295,10 +1309,7 @@ impl Library {
     }
 
     fn reread(&self, text: &str) -> Result<Self, Error> {
-        Ok(Self {
-            encoding: self.encoding,
-            ..Self::parse(text)?
-        })
+        Self::from_text(Cow::Borrowed(text), self.encoding)
     }
 
     /// What the file has: all its models but those inside a subcircuit, or with a name only that model, its remarks and
@@ -1337,7 +1348,7 @@ impl Library {
     /// The dialect the file is written in.
     pub fn dialect(&self) -> Dialect {
         let mut found = Dialect::Generic;
-        let includes = !self.includes().is_empty();
+        let includes = self.include_paths().next().is_some();
         for line in &self.lines {
             let text = line.text.to_ascii_lowercase();
             let head = text.split_whitespace().next().unwrap_or_default();
@@ -1379,7 +1390,7 @@ impl Library {
     /// The lines of the file that a model taken out goes without although they can change its
     /// results: a temperature, and files that it includes.
     pub(crate) fn left_out(&self) -> Vec<Diagnostic> {
-        let includes = self.includes().into_iter().map(|path| {
+        let includes = self.include_paths().map(|path| {
             let message = format!("the file includes {path}, which was not read and is left out");
             Diagnostic::warning(codes::SPICE_LEFT_OUT, message).about(path)
         });
@@ -1501,7 +1512,7 @@ impl Library {
             let note = note.on_line(number_of(line.span.0 + 1)).about(value);
             say(note.times(number_of(others + 1)));
         }
-        for path in self.includes() {
+        for path in self.include_paths() {
             let message = format!("it includes {path}: put that file's models into this one");
             say(Diagnostic::error(codes::SPICE_INCLUDE, message).about(path));
         }

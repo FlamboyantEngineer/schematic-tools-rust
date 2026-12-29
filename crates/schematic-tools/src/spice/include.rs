@@ -1,8 +1,9 @@
 //! Model files that include others, put together into one text.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
-use super::{Library, is_section, line_ranges, uncomment, words};
+use super::{Encoding, Library, is_section, line_ranges, uncomment, words};
 use crate::{Error, decode_text};
 
 /// How deep files may include each other.
@@ -13,14 +14,18 @@ const MAX_BYTES: usize = 64 << 20;
 
 /// The file that a line includes, as written but for its quotes, and the library section it takes.
 pub(super) fn included<'a>(words: &[&'a str]) -> Option<(&'a str, Option<&'a str>)> {
-    let head = words.first()?.to_ascii_lowercase();
+    let head = words.first()?;
     let word = *words.get(1)?;
     let path = word.trim_matches(['"', '\'']);
-    if head.starts_with(".inc") {
+    if head
+        .get(..4)
+        .is_some_and(|s| s.eq_ignore_ascii_case(".inc"))
+    {
         Some((path, None))
     } else {
         // `.lib tt` opens a section of its own file.
-        (head == ".lib" && !is_section(word)).then(|| (path, words.get(2).copied()))
+        (head.eq_ignore_ascii_case(".lib") && !is_section(word))
+            .then(|| (path, words.get(2).copied()))
     }
 }
 
@@ -40,10 +45,20 @@ impl Library {
         bytes: &[u8],
         open: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
     ) -> Result<Self, Error> {
-        let text = decode_text(bytes);
-        let library = Self::parse(&text)?;
-        if library.includes().is_empty() {
-            return Self::read(bytes).or(Ok(library));
+        // Only a marked file can need different text for expansion and for editing.
+        // Expansion drops the mark and recovers truncated UTF-16.
+        let marked = Encoding::marked(bytes);
+        let library = if marked {
+            Self::from_text(Cow::Owned(decode_text(bytes)), Encoding::Utf8)?
+        } else {
+            Self::read(bytes)?
+        };
+        if library.include_paths().next().is_none() {
+            return if marked {
+                Self::read(bytes).or(Ok(library))
+            } else {
+                Ok(library)
+            };
         }
         let mut whole = Whole {
             open,
@@ -53,8 +68,8 @@ impl Library {
             above: Vec::new(),
             there: HashSet::new(),
         };
-        whole.add(&text, "", None)?;
-        Self::parse(&whole.out)
+        whole.add(library.text(), "", None)?;
+        Self::from_text(Cow::Owned(whole.out), Encoding::Utf8)
     }
 }
 
