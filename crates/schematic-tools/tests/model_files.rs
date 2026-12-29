@@ -6,7 +6,7 @@ use schematic_tools::codes;
 use schematic_tools::ibis::Ibis;
 use schematic_tools::model_file::ModelFile;
 use schematic_tools::simulation::{Simulation, is_model_file};
-use schematic_tools::spice::{Dialect, Library, Report};
+use schematic_tools::spice::{Dialect, Encoding, Library, Report};
 use schematic_tools::symbol::SymbolSpec;
 
 const FILE: &str = "* Example parts
@@ -168,6 +168,42 @@ fn a_model_file_is_known_by_what_is_in_it() {
         panic!("a SPICE file");
     };
     assert_eq!(library.text(), FILE);
+}
+
+#[test]
+fn a_mark_preserves_text_encoding_without_hiding_binary_or_ibis_headers() {
+    for encoding in [Encoding::Utf8, Encoding::Utf16Le, Encoding::Utf16Be] {
+        let bytes = |text: &str| encoding.encode(&format!("\u{feff}{text}")).unwrap();
+        let binary = bytes("<Binary File>");
+        assert!(ModelFile::read(&binary).is_err());
+        assert!(Library::read(&binary).is_err());
+        assert!(matches!(
+            ModelFile::read(&bytes(IBS)),
+            Ok(ModelFile::Ibis(_))
+        ));
+        let original = bytes(FILE);
+        let ModelFile::Spice(library) = ModelFile::read(&original).unwrap() else {
+            panic!("expected SPICE");
+        };
+        assert_eq!(library.to_bytes().unwrap(), original);
+    }
+}
+
+#[test]
+fn windows_1252_never_substitutes_a_different_character_for_a_control() {
+    assert!(Encoding::Windows1252.encode("\u{80}").is_err());
+    assert_eq!(
+        Encoding::Windows1252.encode("€\u{81}").unwrap(),
+        [0x80, 0x81]
+    );
+}
+
+#[test]
+fn ibis_supply_pins_and_trailing_text_cannot_add_buffers() {
+    let text = IBS.replace("[End]", "[Model] GND\n[End]\n[Model] Outside");
+    let ibis = Ibis::parse(&text).unwrap();
+    assert_eq!(ibis.models.len(), 3);
+    assert_eq!(ibis.buffers(&ibis.components[0].pins[2]).count(), 0);
 }
 
 #[test]

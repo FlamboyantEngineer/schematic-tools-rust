@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use super::{Encoding, Library, is_section, line_ranges, uncomment, words};
-use crate::{Error, decode_text};
+use crate::{Error, decode_text, model_text};
 
 /// How deep files may include each other.
 const MAX_DEPTH: usize = 16;
@@ -24,7 +24,7 @@ pub(super) fn included<'a>(words: &[&'a str]) -> Option<(&'a str, Option<&'a str
         Some((path, None))
     } else {
         // `.lib tt` opens a section of its own file.
-        (head.eq_ignore_ascii_case(".lib") && !is_section(word))
+        (head.eq_ignore_ascii_case(".lib") && (words.len() > 2 || !is_section(word)))
             .then(|| (path, words.get(2).copied()))
     }
 }
@@ -45,20 +45,10 @@ impl Library {
         bytes: &[u8],
         open: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
     ) -> Result<Self, Error> {
-        // Only a marked file can need different text for expansion and for editing.
-        // Expansion drops the mark and recovers truncated UTF-16.
-        let marked = Encoding::marked(bytes);
-        let library = if marked {
-            Self::from_text(Cow::Owned(decode_text(bytes)), Encoding::Utf8)?
-        } else {
-            Self::read(bytes)?
-        };
+        let (text, encoding) = model_text(bytes);
+        let library = Self::from_text(Cow::Owned(text), encoding)?;
         if library.include_paths().next().is_none() {
-            return if marked {
-                Self::read(bytes).or(Ok(library))
-            } else {
-                Ok(library)
-            };
+            return Ok(library);
         }
         let mut whole = Whole {
             open,
@@ -92,11 +82,13 @@ impl Whole<'_> {
         let mut found = section.is_none();
         // Whether the lines here are wanted.
         let mut open = found;
-        for range in line_ranges(text) {
+        let ranges = line_ranges(text);
+        let hspice = super::is_hspice(text, &ranges);
+        for range in ranges {
             let raw = &text[range];
             let code = raw.trim_start();
             let words = if code.starts_with('.') {
-                words(uncomment(code, false))
+                words(uncomment(code, hspice))
             } else {
                 Vec::new()
             };

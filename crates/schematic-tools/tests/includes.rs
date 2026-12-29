@@ -78,6 +78,18 @@ fn damaged_marked_text_is_recovered_but_binary_text_is_rejected() {
 }
 
 #[test]
+fn quoted_paths_and_hspice_section_comments_survive_expansion() {
+    let top = ".include \"vendor; rev $2.lib\" ; ignore\n.lib corners tt\n";
+    let part = ".lib tt $typical\n.model CT D\n.endl\n.lib ff\n.model CF D\n.endl\n";
+    let all = files(&[("vendor; rev $2.lib", ".model DX D"), ("corners", part)]);
+    let plain = Library::parse(top).unwrap();
+    assert_eq!(plain.includes(), ["vendor; rev $2.lib", "corners"]);
+    let expanded = read(top, &all).unwrap();
+    assert_eq!(expanded.text(), ".model DX D\n.model CT D\n");
+    assert_eq!(expanded.includes(), [] as [String; 0]);
+}
+
+#[test]
 fn a_model_finds_what_it_needs_in_included_files() {
     let all = files(&[("sub/core.lib", CORE), ("sub/more.lib", MORE)]);
     let library = read(TOP, &all).unwrap();

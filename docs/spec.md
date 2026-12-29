@@ -196,9 +196,10 @@ description from `SchSymbol::description` of `ecad-model`; an empty one or `~` d
 
 Names are the same in any case. A file is UTF-8, UTF-16 or Windows-1252, with or without a
 byte-order mark; lines end at `\n`, `\r\n` or a lone `\r`. `spice::Library::read` and `to_bytes`
-keep the encoding, so bytes that no edit touches stay.
+keep the encoding, so bytes that no edit touches stay. Windows-1252 edits reject characters
+without a matching byte. A byte-order mark does not hide a binary file marker.
 
-- `;` starts a comment, and so does `$` after a blank. A `$` with a name behind it, such as
+- Outside quotes and braces, `;` starts a comment, and so does `$` after a blank. A `$` with a name behind it, such as
   PSpice's `$N_0001` and `$G_DPWR`, is a node, except at the start of a line and in a file with
   HSPICE sections (`.endl`).
 - A model is looked for in the subcircuit that uses it, then in those around it, then in the file.
@@ -220,7 +221,8 @@ keep the encoding, so bytes that no edit touches stay.
 - `rename` leaves nodes, parameters and the models of a subcircuit that have the same name. A model
   that several sections define gets the new name in each.
 - `Library::read_with` puts each file that `.include` or `.lib "file" section` names in place of the line,
-  below the folder of the file that names it. The caller opens the files. A file comes in once. What is
+  below the folder of the file that names it. A section argument also identifies an unquoted file
+  with no extension. HSPICE section headers allow trailing comments. The caller opens the files. A file comes in once. What is
   not given stays an include, with an error in `check`. Refused: files that include each other in a circle,
   more than 16 deep, more than 1024 files or 64 MiB together, and a section that is not there.
 - A report on one model warns about a `.temp` line and about includes that were not read, which do not go
@@ -234,6 +236,7 @@ keep the encoding, so bytes that no edit touches stay.
 
 `ibis::Ibis::parse` gives the components with their pins, the buffer models with their kind, and the model
 selectors. `Ibis::buffers` gives the buffers a pin can have, through its selector when it names one.
+Power, ground and unconnected pins have no buffer. Reading ends at `[End]`.
 
 ## Command line
 

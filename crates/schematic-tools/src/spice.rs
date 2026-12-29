@@ -116,13 +116,6 @@ const WINDOWS_1252: [char; 32] = [
 ];
 
 impl Encoding {
-    pub(crate) fn marked(bytes: &[u8]) -> bool {
-        matches!(
-            bytes,
-            [0xff, 0xfe, ..] | [0xfe, 0xff, ..] | [0xef, 0xbb, 0xbf, ..]
-        )
-    }
-
     /// The encoding of a file. UTF-16 is known by its mark, or by two leading ASCII characters.
     pub fn of(bytes: &[u8]) -> Self {
         Self::unicode(bytes).map_or(Self::Windows1252, |(_, encoding)| encoding)
@@ -165,9 +158,14 @@ impl Encoding {
             Self::Utf16Be => text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
             Self::Windows1252 => {
                 let byte = |c: char| {
-                    let special = WINDOWS_1252.iter().position(|w| *w == c);
-                    let code = special.map_or(c as usize, |i| i + 0x80);
-                    u8::try_from(code).map_err(|_| {
+                    let code = match c as u32 {
+                        0..=0x7f | 0xa0..=0xff => Some(c as u8),
+                        _ => WINDOWS_1252
+                            .iter()
+                            .position(|w| *w == c)
+                            .map(|i| i as u8 + 0x80),
+                    };
+                    code.ok_or_else(|| {
                         Error::Invalid(format!(
                             "the file is in Windows-1252, which does not have {c:?}"
                         ))
@@ -434,8 +432,12 @@ fn is_optional(words: &[&str], i: usize) -> bool {
 fn uncomment(line: &str, hspice: bool) -> &str {
     let mut depth = 0usize;
     let mut before = None;
+    let mut quote = None;
     for (i, c) in line.char_indices() {
         match c {
+            _ if quote == Some(c) => quote = None,
+            _ if quote.is_some() => {}
+            '\'' | '"' => quote = Some(c),
             '{' => depth += 1,
             '}' => depth = depth.saturating_sub(1),
             ';' if depth == 0 => return &line[..i],
@@ -456,6 +458,16 @@ fn uncomment(line: &str, hspice: bool) -> &str {
 /// Whether what follows a `$` is a name.
 fn named_after(rest: &str) -> bool {
     rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+}
+
+/// HSPICE sections change how a dollar sign starts a comment, including on section headers.
+fn is_hspice(text: &str, ranges: &[Range<usize>]) -> bool {
+    ranges.iter().any(|range| {
+        text[range.clone()]
+            .split_whitespace()
+            .next()
+            .is_some_and(|w| w.eq_ignore_ascii_case(".endl"))
+    })
 }
 
 /// Byte range of each line without its end, which is `\n`, `\r\n` or a lone `\r`.
@@ -518,7 +530,8 @@ impl Library {
     }
 
     pub(crate) fn from_text(text: Cow<'_, str>, encoding: Encoding) -> Result<Self, Error> {
-        let start = text.get(..text.floor_char_boundary(4096)).unwrap_or(&text);
+        let body = text.trim_start_matches('\u{feff}');
+        let start = &body[..body.floor_char_boundary(4096)];
         if start.contains('\0') || start.starts_with("<Binary File>") {
             return Err(Error::Parse(
                 "this is a binary file, not SPICE text".to_owned(),
@@ -595,18 +608,9 @@ impl Library {
         &self.text[self.ranges[line].clone()]
     }
 
-    /// Whether the file has HSPICE's sections, in which `$` starts a comment also without a blank
-    /// behind it.
-    fn is_hspice(&self) -> bool {
-        (0..self.ranges.len()).any(|i| {
-            let first = self.raw(i).split_whitespace().next();
-            first.is_some_and(|w| w.eq_ignore_ascii_case(".endl"))
-        })
-    }
-
     /// Joins continuation lines and drops comments.
     fn join(&mut self) {
-        let hspice = self.is_hspice();
+        let hspice = is_hspice(&self.text, &self.ranges);
         let mut lines: Vec<Line> = Vec::new();
         for i in 0..self.ranges.len() {
             let raw = self.raw(i);
@@ -977,7 +981,7 @@ impl Library {
         }
         spans.sort_unstable();
         spans.dedup();
-        let hspice = !self.sections.is_empty() || self.is_hspice();
+        let hspice = !self.sections.is_empty() || is_hspice(&self.text, &self.ranges);
         let mut out = String::new();
         for (first, last) in spans {
             for line in first..=last {

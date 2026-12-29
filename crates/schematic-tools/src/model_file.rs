@@ -1,8 +1,8 @@
 //! A simulation model file of any kind, told by what is in it.
 
 use crate::ibis::Ibis;
-use crate::spice::{Encoding, Library};
-use crate::{Error, decode_text};
+use crate::spice::Library;
+use crate::{Error, model_text};
 
 /// What a file named like a model file ([`is_model_file`](crate::simulation::is_model_file)) holds.
 #[derive(Debug, Clone)]
@@ -20,15 +20,12 @@ impl ModelFile {
     /// # Errors
     /// When the file is binary.
     pub fn read(bytes: &[u8]) -> Result<Self, Error> {
-        // Only a marked file can need different text for detection and a lossless edit.
-        let (text, encoding) = if Encoding::marked(bytes) {
-            (decode_text(bytes), None)
-        } else {
-            let (text, encoding) = Encoding::read(bytes);
-            (text, Some(encoding))
-        };
+        let (text, encoding) = model_text(bytes);
         // `[Comment Char]` can come before the version.
-        let mut keywords = text.split(['\n', '\r']).map(str::trim);
+        let mut keywords = text
+            .trim_start_matches('\u{feff}')
+            .split(['\n', '\r'])
+            .map(str::trim);
         let is_ibis = keywords
             .by_ref()
             .filter(|l| l.starts_with('['))
@@ -40,11 +37,6 @@ impl ModelFile {
         if is_ibis {
             return Ibis::parse(&text).map(Self::Ibis);
         }
-        match encoding {
-            Some(encoding) => Library::from_text(text.into(), encoding),
-            // A cut file has no encoding to keep.
-            None => Library::read(bytes).or_else(|_| Library::parse(&text)),
-        }
-        .map(Self::Spice)
+        Library::from_text(text.into(), encoding).map(Self::Spice)
     }
 }

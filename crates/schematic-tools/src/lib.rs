@@ -113,25 +113,31 @@ impl std::error::Error for Error {}
 ///
 /// [`spice::Library::read`] keeps the encoding, for a file that is written again.
 pub fn decode_text(bytes: &[u8]) -> String {
-    let unit = match bytes {
-        [0xff, 0xfe, ..] => Some(u16::from_le_bytes as fn([u8; 2]) -> u16),
-        [0xfe, 0xff, ..] => Some(u16::from_be_bytes as fn([u8; 2]) -> u16),
-        _ => None,
-    };
+    let (mut text, _) = model_text(bytes);
+    if text.starts_with('\u{feff}') {
+        text.remove(0);
+    }
+    text
+}
+
+/// Keep a complete file's encoding and mark for edits. Only a damaged, marked UTF-16
+/// file needs recovery, in which case the recovered text has no original encoding.
+fn model_text(bytes: &[u8]) -> (String, spice::Encoding) {
     let (text, encoding) = spice::Encoding::read(bytes);
-    if let Some(unit) = unit
-        && encoding == spice::Encoding::Windows1252
-    {
-        let units = bytes[2..].chunks(2).map(|c| match c {
-            [a, b] => unit([*a, *b]),
-            _ => 0xfffd,
-        });
-        return char::decode_utf16(units)
-            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-            .collect();
+    if encoding != spice::Encoding::Windows1252 {
+        return (text, encoding);
     }
-    match text.strip_prefix('\u{feff}') {
-        Some(rest) => rest.to_owned(),
-        None => text,
-    }
+    let unit = match bytes {
+        [0xff, 0xfe, ..] => u16::from_le_bytes as fn([u8; 2]) -> u16,
+        [0xfe, 0xff, ..] => u16::from_be_bytes,
+        _ => return (text, encoding),
+    };
+    let units = bytes[2..].chunks(2).map(|c| match c {
+        [a, b] => unit([*a, *b]),
+        _ => 0xfffd,
+    });
+    let recovered = char::decode_utf16(units)
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect();
+    (recovered, spice::Encoding::Utf8)
 }
