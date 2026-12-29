@@ -87,6 +87,7 @@ impl Ibis {
                 section = keyword.to_lowercase().replace('_', " ");
                 let value = rest.trim().to_owned();
                 match section.as_str() {
+                    "end" => break,
                     "ibis ver" => out.version = value,
                     "comment char" => {
                         comment = value.chars().next().unwrap_or(comment);
@@ -154,12 +155,17 @@ impl Ibis {
     /// The buffers a pin can have: its model, or those of its model selector. None for a supply and a
     /// pin that is not connected. IBIS tells names apart by case.
     pub fn buffers(&self, pin: &IbisPin) -> impl Iterator<Item = &IbisModel> {
-        let selector = self.selectors.iter().find(|s| s.name == pin.model);
-        let names = selector.map_or(std::slice::from_ref(&pin.model), |s| &s.models[..]);
-        let names = names.to_vec();
-        names
+        let find = |name: &str| self.models.iter().find(|m| m.name == name);
+        let (direct, choices) = if matches!(pin.model.as_str(), "POWER" | "GND" | "NC") {
+            (None, &[][..])
+        } else if let Some(selector) = self.selectors.iter().find(|s| s.name == pin.model) {
+            (None, selector.models.as_slice())
+        } else {
+            (find(&pin.model), &[][..])
+        };
+        direct
             .into_iter()
-            .filter_map(|name| self.models.iter().find(|m| m.name == name))
+            .chain(choices.iter().filter_map(move |name| find(name)))
     }
 }
 
