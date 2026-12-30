@@ -27,7 +27,7 @@ use ecad_model::Severity;
 use ecad_model::schematic::SimModel;
 use schematic_tools::ibis::Ibis;
 use schematic_tools::model_file::ModelFile;
-use schematic_tools::spice::{Library, ModelKind, Report};
+use schematic_tools::spice::{ModelKind, Report};
 use schematic_tools::symbol::{self, SymbolSpec};
 use serde::Serialize;
 
@@ -176,10 +176,9 @@ fn models_of(path: &Path, name: Option<&str>) -> Result<Found, String> {
     let library = match ModelFile::read(&bytes).map_err(|e| e.to_string())? {
         ModelFile::Ibis(ibis) if name.is_none() => return Ok(Found::Ibis { ibis }),
         ModelFile::Ibis(_) => return Err("an IBIS file has no SPICE models to extract".into()),
-        ModelFile::Spice(_) => {
-            Library::read_with(&bytes, &mut |name| std::fs::read(beside(path, name)).ok())
-                .map_err(|e| e.to_string())?
-        }
+        ModelFile::Spice(library) => library
+            .with_includes(&mut |name| std::fs::read(beside(path, name)).ok())
+            .map_err(|e| e.to_string())?,
     };
     let report = library.report(name).map_err(|e| e.reason())?;
     Ok(Found::Spice { report })

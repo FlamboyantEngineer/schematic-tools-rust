@@ -46,9 +46,20 @@ impl Library {
         open: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
     ) -> Result<Self, Error> {
         let (text, encoding) = model_text(bytes);
-        let library = Self::from_text(Cow::Owned(text), encoding)?;
-        if library.include_paths().next().is_none() {
-            return Ok(library);
+        Self::from_text(Cow::Owned(text), encoding)?.with_includes(open)
+    }
+
+    /// Expands includes as in [`Self::read_with`] on a library already read, such as the one
+    /// in [`crate::model_file::ModelFile::Spice`]. A library without includes stays as it is.
+    ///
+    /// # Errors
+    /// As [`Self::read_with`].
+    pub fn with_includes(
+        self,
+        open: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
+    ) -> Result<Self, Error> {
+        if self.include_paths().next().is_none() {
+            return Ok(self);
         }
         let mut whole = Whole {
             open,
@@ -58,7 +69,8 @@ impl Library {
             above: Vec::new(),
             there: HashSet::new(),
         };
-        whole.add(library.text(), "", None)?;
+        whole.add(self.text(), "", None)?;
+        drop(self);
         Self::from_text(Cow::Owned(whole.out), Encoding::Utf8)
     }
 }
@@ -92,9 +104,7 @@ impl Whole<'_> {
             } else {
                 Vec::new()
             };
-            let head = words
-                .first()
-                .map_or_else(String::new, |w| w.to_ascii_lowercase());
+            let head = super::directive(&words);
             if let Some(wanted) = section {
                 match (head.as_str(), words.as_slice()) {
                     (".lib", [_, this]) if is_section(this) => {
@@ -122,8 +132,7 @@ impl Whole<'_> {
                 ".ends" => self.inside = self.inside.saturating_sub(1),
                 _ => {}
             }
-            self.out.push_str(raw);
-            self.out.push('\n');
+            super::push_line(&mut self.out, raw, section.is_some() && hspice);
             if self.out.len() > MAX_BYTES {
                 return Err(Error::Invalid(format!(
                     "the file and those it includes have more than {} MiB",
@@ -160,8 +169,11 @@ impl Whole<'_> {
         let Some(bytes) = (self.open)(name) else {
             return Ok(false);
         };
+        let text = decode_text(&bytes);
+        crate::check_model_text(&text)
+            .map_err(|e| Error::Parse(format!("{name}: {}", e.reason())))?;
         self.above.push(key.clone());
-        self.add(&decode_text(&bytes), name, section)?;
+        self.add(&text, name, section)?;
         self.above.pop();
         if self.inside == 0 {
             self.there.insert(key);

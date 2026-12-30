@@ -85,28 +85,28 @@ impl Ibis {
             let line = raw.split(comment).next().unwrap_or_default().trim();
             if let Some((keyword, rest)) = line.strip_prefix('[').and_then(|l| l.split_once(']')) {
                 section = keyword.to_lowercase().replace('_', " ");
-                let value = rest.trim().to_owned();
+                let value = rest.trim();
                 match section.as_str() {
                     "end" => break,
-                    "ibis ver" => out.version = value,
+                    "ibis ver" => value.clone_into(&mut out.version),
                     "comment char" => {
                         comment = value.chars().next().unwrap_or(comment);
                     }
                     "component" => out.components.push(IbisComponent {
-                        name: value,
+                        name: value.to_owned(),
                         ..IbisComponent::default()
                     }),
                     "manufacturer" => {
                         if let Some(c) = out.components.last_mut() {
-                            c.manufacturer = value;
+                            value.clone_into(&mut c.manufacturer);
                         }
                     }
                     "model" => out.models.push(IbisModel {
-                        name: value,
+                        name: value.to_owned(),
                         ..IbisModel::default()
                     }),
                     "model selector" => out.selectors.push(IbisSelector {
-                        name: value,
+                        name: value.to_owned(),
                         ..IbisSelector::default()
                     }),
                     "voltage range" => {
@@ -118,26 +118,35 @@ impl Ibis {
                 }
                 continue;
             }
-            let words: Vec<&str> = line.split_whitespace().collect();
-            match (section.as_str(), words.as_slice()) {
-                ("pin", [number, name, model, ..]) => {
-                    if let Some(c) = out.components.last_mut() {
+            // Leave waveform and clamp tables unread. Only the first columns of pin,
+            // selector and model rows describe a buffer.
+            let mut words = line.split_whitespace();
+            match section.as_str() {
+                "pin" => {
+                    if let (Some(c), Some(number), Some(name), Some(model)) = (
+                        out.components.last_mut(),
+                        words.next(),
+                        words.next(),
+                        words.next(),
+                    ) {
                         c.pins.push(IbisPin {
-                            number: (*number).to_owned(),
-                            name: (*name).to_owned(),
-                            model: (*model).to_owned(),
+                            number: number.to_owned(),
+                            name: name.to_owned(),
+                            model: model.to_owned(),
                         });
                     }
                 }
-                ("model selector", [model, ..]) => {
-                    if let Some(s) = out.selectors.last_mut() {
-                        s.models.push((*model).to_owned());
+                "model selector" => {
+                    if let (Some(s), Some(model)) = (out.selectors.last_mut(), words.next()) {
+                        s.models.push(model.to_owned());
                     }
                 }
-                ("model", [key, value, ..]) => {
-                    if let Some(m) = out.models.last_mut() {
+                "model" => {
+                    if let (Some(m), Some(key), Some(value)) =
+                        (out.models.last_mut(), words.next(), words.next())
+                    {
                         if key.eq_ignore_ascii_case("Model_type") {
-                            (*value).clone_into(&mut m.kind);
+                            value.clone_into(&mut m.kind);
                         } else if key.eq_ignore_ascii_case("Polarity") {
                             m.inverting = value.eq_ignore_ascii_case("Inverting");
                         }

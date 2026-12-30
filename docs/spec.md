@@ -57,7 +57,8 @@ checked by what `edit::describe` gives.
 a library reader gives them. It lists pins without a pad, pads without a pin and pads that pins of
 different numbers go to. Holes without copper and pads without a number do not count.
 `pads::pad_map_for_numbers` makes the same comparison with the land numbers alone. The caller
-leaves out non-plated holes. Both functions trim the numbers and count repeated lands once.
+leaves out non-plated holes. Both functions trim the pin and pad numbers and count repeated lands
+once. A pin repeated on several units is still one pin.
 
 ## Notes and errors
 
@@ -197,12 +198,14 @@ description from `SchSymbol::description` of `ecad-model`; an empty one or `~` d
 Names are the same in any case. A file is UTF-8, UTF-16 or Windows-1252, with or without a
 byte-order mark; lines end at `\n`, `\r\n` or a lone `\r`. `spice::Library::read` and `to_bytes`
 keep the encoding, so bytes that no edit touches stay. Windows-1252 edits reject characters
-without a matching byte. A byte-order mark does not hide a binary file marker.
+without a matching byte. A byte-order mark does not hide a binary file marker. Model files and
+their includes are checked for binary headers before selecting a library section or reading IBIS data.
 
 - Outside quotes and braces, `;` starts a comment, and so does `$` after a blank. A `$` with a name behind it, such as
   PSpice's `$N_0001` and `$G_DPWR`, is a node, except at the start of a line and in a file with
   HSPICE sections (`.endl`).
 - A model is looked for in the subcircuit that uses it, then in those around it, then in the file.
+  Local model names can repeat in distinct subcircuits even if these have the same local name.
 - Devices that name a model: `X D Q J Z M S W`, `R C L` (before or after the value), `K` (after the
   coupling), `O` and `A` (the last word), and `U N P Y T` with any number of nodes. In a digital device,
   an `O` or `N` with `DGTLNET=` and a `uio` model, which names its converters in quotes, a name
@@ -222,7 +225,10 @@ without a matching byte. A byte-order mark does not hide a binary file marker.
   that several sections define gets the new name in each.
 - `Library::read_with` puts each file that `.include` or `.lib "file" section` names in place of the line,
   below the folder of the file that names it. A section argument also identifies an unquoted file
-  with no extension. HSPICE section headers allow trailing comments. The caller opens the files. A file comes in once. What is
+  with no extension. HSPICE section headers allow trailing comments. When a section is included or
+  extracted, a comment such as `$ports` becomes `$ ports` so it remains a comment outside the
+  section. `Library::with_includes` expands includes on a library already read.
+  The caller opens the files. A file comes in once. What is
   not given stays an include, with an error in `check`. Refused: files that include each other in a circle,
   more than 16 deep, more than 1024 files or 64 MiB together, and a section that is not there.
 - A report on one model warns about a `.temp` line and about includes that were not read, which do not go
