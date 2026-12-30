@@ -110,9 +110,15 @@ impl Whole<'_> {
                     (".lib", [_, this]) if is_section(this) => {
                         open = this.eq_ignore_ascii_case(wanted);
                         found |= open;
+                        if open {
+                            self.preserve_marker(raw)?;
+                        }
                         continue;
                     }
                     (".endl", _) => {
+                        if open {
+                            self.preserve_marker(raw)?;
+                        }
                         open = false;
                         continue;
                     }
@@ -123,7 +129,7 @@ impl Whole<'_> {
                 continue;
             }
             if let Some((path, part)) = included(&words)
-                && self.include(&below(name, path), part)?
+                && self.include(&below(name, path), part, raw)?
             {
                 continue;
             }
@@ -132,13 +138,7 @@ impl Whole<'_> {
                 ".ends" => self.inside = self.inside.saturating_sub(1),
                 _ => {}
             }
-            super::push_line(&mut self.out, raw, section.is_some() && hspice);
-            if self.out.len() > MAX_BYTES {
-                return Err(Error::Invalid(format!(
-                    "the file and those it includes have more than {} MiB",
-                    MAX_BYTES >> 20
-                )));
-            }
+            self.push_line(raw, section.is_some() && hspice)?;
         }
         if found {
             Ok(())
@@ -150,13 +150,34 @@ impl Whole<'_> {
         }
     }
 
+    fn push_line(&mut self, raw: &str, leaving_section: bool) -> Result<(), Error> {
+        super::push_line(&mut self.out, raw, leaving_section);
+        if self.out.len() > MAX_BYTES {
+            return Err(Error::Invalid(format!(
+                "the file and those it includes have more than {} MiB",
+                MAX_BYTES >> 20
+            )));
+        }
+        Ok(())
+    }
+
+    /// A directive lost during expansion can itself carry an encryption marker.
+    fn preserve_marker(&mut self, raw: &str) -> Result<(), Error> {
+        if super::encryption_marker(raw) {
+            self.out.push_str("* ");
+            self.push_line(raw, false)?;
+        }
+        Ok(())
+    }
+
     /// Adds an included file; `false` when it is not there.
-    fn include(&mut self, name: &str, section: Option<&str>) -> Result<bool, Error> {
+    fn include(&mut self, name: &str, section: Option<&str>, raw: &str) -> Result<bool, Error> {
         let key = (name.to_owned(), section.map(str::to_ascii_lowercase));
         if self.above.contains(&key) {
             return Err(Error::Invalid(format!("{name} includes itself")));
         }
         if self.there.contains(&key) {
+            self.preserve_marker(raw)?;
             return Ok(true);
         }
         self.files += 1;
@@ -169,6 +190,7 @@ impl Whole<'_> {
         let Some(bytes) = (self.open)(name) else {
             return Ok(false);
         };
+        self.preserve_marker(raw)?;
         let text = decode_text(&bytes);
         crate::check_model_text(&text)
             .map_err(|e| Error::Parse(format!("{name}: {}", e.reason())))?;

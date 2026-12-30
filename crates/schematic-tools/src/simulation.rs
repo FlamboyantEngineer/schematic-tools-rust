@@ -122,13 +122,12 @@ impl Simulation {
         } else {
             self.model_of_text(&mut warnings)?
         };
-        let nodes = std::mem::take(&mut out.nodes);
         if let Some(unknown) = self
             .pins
             .keys()
-            .find(|k| !nodes.iter().any(|n| n.name.eq_ignore_ascii_case(k)))
+            .find(|k| !out.nodes.iter().any(|n| n.name.eq_ignore_ascii_case(k)))
         {
-            let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+            let names: Vec<&str> = out.nodes.iter().map(|n| n.name.as_str()).collect();
             return Err(Error::Invalid(format!(
                 "simulation: the model has no node {unknown}; its nodes are {}",
                 names.join(", ")
@@ -146,8 +145,8 @@ impl Simulation {
             }
         }
         let mut missing = Vec::new();
-        for node in nodes {
-            let pin = match mapping.get(&node.name.to_ascii_lowercase()).copied() {
+        for node in &mut out.nodes {
+            node.pin = match mapping.get(&node.name.to_ascii_lowercase()).copied() {
                 Some("") => None,
                 Some(pin) => Some(find_pin(spec, pin, &mut warnings)?),
                 None => {
@@ -158,10 +157,6 @@ impl Simulation {
                     pin
                 }
             };
-            out.nodes.push(SimNode {
-                name: node.name,
-                pin,
-            });
         }
         if !missing.is_empty() {
             return Err(Error::UnmappedNodes(missing));
@@ -182,16 +177,6 @@ impl Simulation {
             let numbers = open.iter().flat_map(|p| &p.numbers);
             warnings.push(about_pins(codes::PIN_NOT_SIMULATED, message, numbers));
         }
-        // An element's value goes by its letter, as in KiCad.
-        let element = out.name.is_empty().then(|| out.kind.to_lowercase());
-        out.params = self
-            .params
-            .iter()
-            .map(|(k, v)| (element.as_ref().unwrap_or(k).clone(), v.clone()))
-            .collect();
-        if !out.name.is_empty() && out.kind != "SUBCKT" {
-            out.params.clear();
-        }
         for (k, v) in &out.params {
             let odd = |s: &str| s.is_empty() || s.contains(['"', '\n', '\r', '|', ';']);
             if odd(k) || odd(v) || k.contains([' ', '=']) {
@@ -210,12 +195,14 @@ impl Simulation {
                 "simulation: name the `model`, or set `element` to R, C or L".to_owned(),
             ));
         }
-        if self.params.len() != 1 || !self.params.contains_key("value") {
+        let Some(value) = self.params.get("value").filter(|_| self.params.len() == 1) else {
             return Err(Error::Invalid(format!(
                 "simulation: element {kind} takes one parameter, `value`"
             )));
-        }
+        };
         Ok(SimModel {
+            // An element's value goes by its letter, as in KiCad.
+            params: vec![(kind.to_ascii_lowercase(), value.clone())],
             kind,
             nodes: ["+", "-"]
                 .map(|n| SimNode {
@@ -304,8 +291,11 @@ impl Simulation {
                 model.name
             )));
         }
+        // A wrapper added by tie_bulk has no parameters of its own.
+        let mut params = Vec::new();
         if model.kind == ModelKind::Subcircuit {
-            for k in self.params.keys() {
+            for (k, v) in &self.params {
+                params.push((k.clone(), v.clone()));
                 if !model.params.iter().any(|(p, _)| p.eq_ignore_ascii_case(k)) {
                     let message = format!("simulation: {} has no parameter {k}", model.name);
                     warnings.push(Diagnostic::warning(codes::UNKNOWN_PARAMETER, message).about(k));
@@ -324,7 +314,7 @@ impl Simulation {
                     pin: None,
                 })
                 .collect(),
-            params: Vec::new(),
+            params,
             file: file_name(&model.name, extension),
             text: library.text().to_owned(),
         })
@@ -350,12 +340,12 @@ fn file_name(model: &str, extension: &str) -> String {
 /// with three pins. A pin map takes a pin once, so the model gets a subcircuit around it that has the
 /// tie. Says so when the bulk is open.
 fn tie_bulk(model: &mut SimModel, warnings: &mut Vec<Diagnostic>) -> Result<(), Error> {
-    if !matches!(model.kind.to_ascii_uppercase().as_str(), "NMOS" | "PMOS") {
+    if !matches!(model.kind.as_str(), "NMOS" | "PMOS") {
         return Ok(());
     }
     let pin = |name: &str| {
         let node = model.nodes.iter().find(|n| n.name == name);
-        node.and_then(|n| n.pin.clone())
+        node.and_then(|n| n.pin.as_deref())
     };
     let bulk = pin("B");
     if bulk.is_none() {
