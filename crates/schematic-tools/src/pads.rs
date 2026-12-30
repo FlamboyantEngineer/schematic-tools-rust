@@ -40,16 +40,21 @@ pub fn pad_map_for_numbers<'a>(
     symbol: &SchSymbol,
     numbers: impl IntoIterator<Item = &'a str>,
 ) -> PadMap {
-    let mut wanted: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    // Keep the first pin number, or None once another number claims the same pad.
+    let mut wanted: BTreeMap<&str, Option<&str>> = BTreeMap::new();
     let others = symbol.other_units.iter().flat_map(|u| &u.pins);
     for pin in symbol.pins.iter().chain(others) {
+        let number = pin.number.trim();
         for pad in pin
             .pad_numbers()
             .iter()
             .map(|n| n.trim())
             .filter(|n| !n.is_empty())
         {
-            wanted.entry(pad).or_default().insert(&pin.number);
+            let owner = wanted.entry(pad).or_insert(Some(number));
+            if *owner != Some(number) {
+                *owner = None;
+            }
         }
     }
     let pads: BTreeSet<&str> = numbers
@@ -71,7 +76,7 @@ pub fn pad_map_for_numbers<'a>(
             .collect(),
         shared: (wanted
             .iter()
-            .filter(|(_, pins)| pins.len() > 1)
+            .filter(|(_, owner)| owner.is_none())
             .map(|(pad, _)| owned(pad)))
         .collect(),
     }

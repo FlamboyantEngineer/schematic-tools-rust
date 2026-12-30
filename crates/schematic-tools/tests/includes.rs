@@ -78,6 +78,22 @@ fn damaged_marked_text_is_recovered_but_binary_text_is_rejected() {
 }
 
 #[test]
+fn a_binary_header_cannot_hide_before_a_selected_section() {
+    let text = "\u{feff}<Binary File>\n.lib tt\n.model DX D\n.endl\n";
+    for top in ["* top\n.include other.lib\n", ".lib other.lib tt\n"] {
+        let error = Library::read_with(top.as_bytes(), &mut |_| {
+            Some(Encoding::Utf16Be.encode(text).unwrap())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("binary") && error.contains("other.lib"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn quoted_paths_and_hspice_section_comments_survive_expansion() {
     let top = ".include \"vendor; rev $2.lib\" ; ignore\n.lib corners tt\n";
     let part = ".lib tt $typical\n.model CT D\n.endl\n.lib ff\n.model CF D\n.endl\n";
@@ -87,6 +103,20 @@ fn quoted_paths_and_hspice_section_comments_survive_expansion() {
     let expanded = read(top, &all).unwrap();
     assert_eq!(expanded.text(), ".model DX D\n.model CT D\n");
     assert_eq!(expanded.includes(), [] as [String; 0]);
+}
+
+#[test]
+fn a_comment_in_a_selected_section_does_not_become_a_node() {
+    let top = ".lib corners tt\n.subckt A P $G_DGND\nX1 P $G_DGND CORE\n.ends\n";
+    let section = ".lib tt $typical\n.subckt CORE P N $ports\nR1 P N 1\n.ends\n.EnDl; done\n";
+    let all = files(&[("corners", section)]);
+    let library = read(top, &all).unwrap();
+    assert_eq!(library.model("A").unwrap().nodes, ["P", "$G_DGND"]);
+    assert_eq!(library.model("CORE").unwrap().nodes, ["P", "N"]);
+    assert!(library.text().contains("CORE P N $ ports"));
+    assert_eq!(library.check(), []);
+    let extracted = Library::parse(section).unwrap().extract("CORE").unwrap();
+    assert_eq!(library.extract("CORE").unwrap(), extracted);
 }
 
 #[test]

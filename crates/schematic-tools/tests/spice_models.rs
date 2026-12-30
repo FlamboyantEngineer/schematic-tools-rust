@@ -1,6 +1,20 @@
 //! What a model takes along from a vendor's file: digital models, options and included files.
 
+use schematic_tools::codes;
 use schematic_tools::spice::Library;
+
+#[test]
+fn repeated_local_names_are_checked_in_their_own_subcircuits() {
+    let local = ".subckt CELL P N\n.model DX D\n.ends\n";
+    let text = format!(".subckt A P N\n{local}.ends\n.subckt B P N\n{local}.ends\n");
+    assert_eq!(Library::parse(&text).unwrap().check(), []);
+
+    let duplicate = text.replacen(".model DX D", ".model DX D\n.model dx D", 1);
+    let remarks = Library::parse(&duplicate).unwrap().check();
+    assert_eq!(remarks.len(), 1);
+    assert_eq!(remarks[0].code, codes::SPICE_DEFINED_TWICE);
+    assert_eq!(remarks[0].line, Some(4));
+}
 
 /// A gate as the PSpice logic libraries have it.
 const GATE: &str = "\

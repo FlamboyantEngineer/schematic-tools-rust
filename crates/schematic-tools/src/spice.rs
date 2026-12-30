@@ -218,13 +218,6 @@ impl Line {
         words(&self.text)
     }
 
-    /// The first word in lower case.
-    fn head(&self) -> String {
-        self.words()
-            .first()
-            .map_or_else(String::new, |w| w.to_lowercase())
-    }
-
     /// Where a word of `text` is in the file; `None` when it goes over several lines.
     fn place(&self, word: &str) -> Option<Range<usize>> {
         let at = offset(&self.text, word);
@@ -233,6 +226,14 @@ impl Line {
         let from = file + (at - start);
         (at + word.len() <= start + len).then(|| from..from + word.len())
     }
+}
+
+/// The directive in lower case. A device line has none.
+fn directive(words: &[&str]) -> String {
+    words
+        .first()
+        .filter(|w| w.starts_with('.'))
+        .map_or_else(String::new, |w| w.to_ascii_lowercase())
 }
 
 /// Where `part`, a slice of `whole`, starts in it.
@@ -460,11 +461,30 @@ fn named_after(rest: &str) -> bool {
     rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')
 }
 
+/// A section loses its delimiters when it is extracted or included. In the resulting
+/// file '$note' would be a node, whereas '$ note' is still a comment.
+fn push_line(out: &mut String, raw: &str, leaving_section: bool) {
+    let mut tail = raw;
+    if leaving_section && !raw.trim_start().starts_with('*') {
+        let code = uncomment(raw, true).len();
+        if let Some(note) = raw[code..].strip_prefix('$')
+            && named_after(note)
+        {
+            out.push_str(&raw[..=code]);
+            out.push(' ');
+            tail = note;
+        }
+    }
+    out.push_str(tail);
+    out.push('\n');
+}
+
 /// HSPICE sections change how a dollar sign starts a comment, including on section headers.
 fn is_hspice(text: &str, ranges: &[Range<usize>]) -> bool {
     ranges.iter().any(|range| {
         text[range.clone()]
-            .split_whitespace()
+            .trim_start()
+            .split(|c: char| c.is_whitespace() || c == ';')
             .next()
             .is_some_and(|w| w.eq_ignore_ascii_case(".endl"))
     })
@@ -530,13 +550,7 @@ impl Library {
     }
 
     pub(crate) fn from_text(text: Cow<'_, str>, encoding: Encoding) -> Result<Self, Error> {
-        let body = text.trim_start_matches('\u{feff}');
-        let start = &body[..body.floor_char_boundary(4096)];
-        if start.contains('\0') || start.starts_with("<Binary File>") {
-            return Err(Error::Parse(
-                "this is a binary file, not SPICE text".to_owned(),
-            ));
-        }
+        crate::check_model_text(&text)?;
         let mut library = Self {
             ranges: line_ranges(&text),
             text: text.into_owned(),
@@ -601,6 +615,7 @@ impl Library {
     fn include_paths(&self) -> impl Iterator<Item = &str> {
         self.lines
             .iter()
+            .filter(|line| line.text.starts_with('.'))
             .filter_map(|line| Some(included(&line.words())?.0))
     }
 
@@ -647,7 +662,7 @@ impl Library {
         let mut open: Option<(usize, String)> = None;
         for i in 0..self.lines.len() {
             let words = self.lines[i].words();
-            match self.lines[i].head().as_str() {
+            match directive(&words).as_str() {
                 ".lib" => {
                     open = match words.as_slice() {
                         [_, name] if is_section(name) => Some((i, (*name).to_owned())),
@@ -705,13 +720,15 @@ impl Library {
         for (at, line) in self.lines.iter().enumerate() {
             let words = line.words();
             let lines = (line.span.0 + 1, line.span.1 + 1);
-            let (kind, nodes, params, optional) = match line.head().as_str() {
+            let (kind, nodes, params, optional) = match directive(&words).as_str() {
                 ".subckt" if words.len() > 1 => {
                     let rest = &words[2..];
                     // Nodes end at `PARAMS:`, `OPTIONAL:` or the name of the first parameter.
                     let end = before_params(rest);
-                    let end = rest[..end].iter().position(|w| w.ends_with(':'));
-                    let end = end.unwrap_or_else(|| before_params(rest));
+                    let end = rest[..end]
+                        .iter()
+                        .position(|w| w.ends_with(':'))
+                        .unwrap_or(end);
                     let nodes = rest[..end].iter().map(|w| (*w).to_owned()).collect();
                     let (params, optional) = subcircuit_pairs(rest);
                     (ModelKind::Subcircuit, nodes, params, optional)
@@ -789,9 +806,11 @@ impl Library {
         {
             params.extend(m.params.iter().map(|p| p.0.to_ascii_lowercase()));
         }
-        for line in self.lines.iter().filter(|l| is_param(&l.head())) {
-            let found = pairs(&line.words());
-            params.extend(found.into_iter().map(|p| p.0.to_ascii_lowercase()));
+        for line in self.lines.iter().filter(|l| l.text.starts_with('.')) {
+            let words = line.words();
+            if is_param(&directive(&words)) {
+                params.extend(pairs(&words).into_iter().map(|p| p.0.to_ascii_lowercase()));
+            }
         }
         let mut uses = Vec::new();
         let mut missing: Vec<(usize, String)> = Vec::new();
@@ -806,7 +825,10 @@ impl Library {
                 continue;
             }
             let words = line.words();
-            if line.head() == ".ends" {
+            if words
+                .first()
+                .is_some_and(|w| w.eq_ignore_ascii_case(".ends"))
+            {
                 if let Some(id) = open.pop() {
                     names.leave(id);
                 }
@@ -985,20 +1007,7 @@ impl Library {
         let mut out = String::new();
         for (first, last) in spans {
             for line in first..=last {
-                let raw = self.raw(line).trim_end();
-                let code = uncomment(raw, hspice).len();
-                match raw[code..].strip_prefix('$') {
-                    // Without the sections `$note` is no comment any more; `$ note` is.
-                    Some(note)
-                        if hspice && named_after(note) && !raw.trim_start().starts_with('*') =>
-                    {
-                        out.push_str(&raw[..=code]);
-                        out.push(' ');
-                        out.push_str(note);
-                    }
-                    _ => out.push_str(raw),
-                }
-                out.push('\n');
+                push_line(&mut out, self.raw(line).trim_end(), hspice);
             }
         }
         Ok(out)
@@ -1020,7 +1029,7 @@ impl Library {
                 while let Some(m) = subcircuits.next_if(|m| m.lines.0 <= at) {
                     inside = inside.max(m.lines.1);
                 }
-                let head = l.head();
+                let head = directive(&l.words());
                 at > inside
                     && (is_param(&head)
                         || head.starts_with(".opt")
@@ -1234,7 +1243,9 @@ impl Library {
                 if self.models[m].kind == ModelKind::Subcircuit {
                     open.push(m);
                 }
-            } else if line.head() == ".ends"
+            } else if words
+                .first()
+                .is_some_and(|w| w.eq_ignore_ascii_case(".ends"))
                 && open.pop().is_some_and(|m| models.contains(&m))
                 && let Some(end) = words.get(1).filter(|w| w.eq_ignore_ascii_case(name))
             {
@@ -1401,7 +1412,7 @@ impl Library {
         let mut inside = 0usize;
         let mut temperatures = Vec::new();
         for line in &self.lines {
-            match line.head().as_str() {
+            match directive(&line.words()).as_str() {
                 ".subckt" => inside += 1,
                 ".ends" => inside = inside.saturating_sub(1),
                 ".temp" if inside == 0 => {
@@ -1431,7 +1442,7 @@ impl Library {
         for line in &self.lines {
             let at = line.span.0 + 1;
             let words = line.words();
-            match line.head().as_str() {
+            match directive(&words).as_str() {
                 ".subckt" => match words.get(1) {
                     Some(name) => open.push((at, name)),
                     None => say(syntax(at, ".subckt has no name".to_owned())),
@@ -1470,8 +1481,8 @@ impl Library {
             say(syntax(at, format!(".subckt {name} has no .ends")));
         }
         let mut names = BTreeSet::new();
-        for m in &self.models {
-            let key = (m.parent.clone(), m.name.to_ascii_lowercase());
+        for (m, scope) in self.models.iter().zip(&self.scopes) {
+            let key = (scope.parent, m.name.to_ascii_lowercase());
             if !names.insert(key) {
                 let message = format!("{} is defined twice", m.name);
                 let note = Diagnostic::error(codes::SPICE_DEFINED_TWICE, message);
@@ -1540,11 +1551,14 @@ impl Library {
     fn instances(&self, say: &mut impl FnMut(Diagnostic)) {
         for used in &self.uses {
             let line = &self.lines[used.line];
-            let Some(id) = used.model.filter(|_| line.head().starts_with('x')) else {
+            let Some(id) = used.model else {
                 continue;
             };
-            let sub = &self.models[id];
             let words = line.words();
+            if !words.first().is_some_and(|w| w.starts_with(['x', 'X'])) {
+                continue;
+            }
+            let sub = &self.models[id];
             let bare = bare_words(&words);
             let of = &line.text[used.at.clone()];
             // The name before the nodes, the subcircuit after them.

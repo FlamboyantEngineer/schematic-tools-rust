@@ -243,8 +243,12 @@ fn a_symbol_of_two_units_is_compared_with_a_footprint() {
             {"numbers": ["2", "9"], "name": "B", "kind": "input", "unit": 2},
         ],
     }));
-    let s = build(&two).unwrap().symbol;
+    let mut s = build(&two).unwrap().symbol;
     assert_eq!(s.other_units.len(), 1);
+    // A library can repeat a supply pin on every unit.
+    let mut repeated = pin(&s, "8").clone();
+    " 8 ".clone_into(&mut repeated.number);
+    s.other_units[0].pins.push(repeated);
     let smd = PadKind::Smd;
     let whole = [("1", smd), ("2", smd), ("8", smd), ("9", smd), ("17", smd)];
     let mut hole = whole.to_vec();

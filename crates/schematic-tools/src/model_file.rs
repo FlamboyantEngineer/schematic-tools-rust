@@ -35,6 +35,7 @@ impl ModelFile {
                 keyword.replace('_', " ").eq_ignore_ascii_case("ibis ver")
             });
         if is_ibis {
+            crate::check_model_text(&text)?;
             return Ibis::parse(&text).map(Self::Ibis);
         }
         Library::from_text(text.into(), encoding).map(Self::Spice)

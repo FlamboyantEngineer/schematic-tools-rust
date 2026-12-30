@@ -106,6 +106,20 @@ fn a_model_is_taken_from_a_file_in_any_encoding() {
 }
 
 #[test]
+fn taking_in_a_model_checks_the_extracted_text_for_binary_data() {
+    let text = format!("{}.subckt F A B\nC1 A B 10\0\n.ends\n", "\n".repeat(4096));
+    let mut simulation = Simulation {
+        model: "F".into(),
+        ..Simulation::default()
+    };
+    let error = simulation
+        .take_in(text.as_bytes(), &mut |_| None)
+        .unwrap_err();
+    assert!(error.to_string().contains("binary"));
+    assert_eq!(simulation.text, "");
+}
+
+#[test]
 fn a_plain_element_takes_nothing_from_a_file() {
     let mut simulation = Simulation {
         element: "R".into(),
@@ -177,6 +191,7 @@ fn a_mark_preserves_text_encoding_without_hiding_binary_or_ibis_headers() {
         let binary = bytes("<Binary File>");
         assert!(ModelFile::read(&binary).is_err());
         assert!(Library::read(&binary).is_err());
+        assert!(ModelFile::read(&bytes(&format!("<Binary File>\n{IBS}"))).is_err());
         assert!(matches!(
             ModelFile::read(&bytes(IBS)),
             Ok(ModelFile::Ibis(_))

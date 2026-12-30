@@ -91,14 +91,18 @@ impl Simulation {
         if self.text.trim().is_empty() && !self.model.is_empty() {
             let library = Library::read_with(file, open)?;
             let text = library.extract(&self.model)?;
-            let missing = Library::parse(&text)?.check();
-            let mut missing = missing.iter().filter(|r| r.code == codes::SPICE_MISSING);
-            if let (Some(missing), Some(unread)) = (
-                missing.find(|r| r.severity == Severity::Error),
-                unread(&library),
-            ) {
-                let why = format!("simulation: {}; {unread}", missing.message);
-                return Err(Error::Invalid(why));
+            if let Some(unread) = unread(&library) {
+                let remarks = Library::parse(&text)?.check();
+                if let Some(missing) = remarks
+                    .iter()
+                    .find(|r| r.code == codes::SPICE_MISSING && r.severity == Severity::Error)
+                {
+                    let why = format!("simulation: {}; {unread}", missing.message);
+                    return Err(Error::Invalid(why));
+                }
+            } else {
+                // The chosen model may start beyond the original header check.
+                crate::check_model_text(&text)?;
             }
             self.text = text;
         }

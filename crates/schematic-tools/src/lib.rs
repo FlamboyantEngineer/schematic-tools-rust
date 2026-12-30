@@ -107,6 +107,18 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Check each decoded file before selecting a section or combining files can hide its header.
+fn check_model_text(text: &str) -> Result<(), Error> {
+    let body = text.trim_start_matches('\u{feff}');
+    let start = &body[..body.floor_char_boundary(4096)];
+    if start.contains('\0') || start.starts_with("<Binary File>") {
+        return Err(Error::Parse(
+            "this is a binary file, not model text".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// The text of a file, whatever tool wrote it, without a byte-order mark: UTF-8, UTF-16 or
 /// Windows-1252. No byte is lost: what is neither UTF-8 nor UTF-16 is taken for Windows-1252. Of a
 /// damaged UTF-16 file with a mark, such as a cut one, it is what can be read.
