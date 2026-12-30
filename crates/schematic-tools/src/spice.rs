@@ -453,7 +453,7 @@ fn uncomment(line: &str, hspice: bool) -> &str {
             ';' if depth == 0 => return &line[..i],
             '$' if depth == 0
                 && before.is_none_or(|(_, b): (bool, char)| b.is_whitespace())
-                && (hspice || before.is_none_or(|b| b.0) || !named_after(&line[i + 1..])) =>
+                && (hspice || before.is_none_or(|b| b.0) || dollar_name(&line[i..]).is_none()) =>
             {
                 return &line[..i];
             }
@@ -465,12 +465,21 @@ fn uncomment(line: &str, hspice: bool) -> &str {
     line
 }
 
-/// Whether what follows a `$` is a name.
-fn named_after(rest: &str) -> bool {
-    rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')
-}
-
 const CDN_START: &str = "$cdnencstart";
+
+/// A possible PSpice node after `$`. An encryption marker stays a comment
+/// even after expansion removes the HSPICE section delimiters.
+fn dollar_name(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix('$')?;
+    if text
+        .get(..CDN_START.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(CDN_START))
+    {
+        return None;
+    }
+    rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        .then_some(rest)
+}
 
 /// A section loses its delimiters when it is extracted or included. In the resulting
 /// file '$note' would be a node, whereas '$ note' is still a comment.
@@ -478,12 +487,7 @@ fn push_line(out: &mut String, raw: &str, leaving_section: bool) {
     let mut tail = raw;
     if leaving_section && !raw.trim_start().starts_with('*') {
         let code = uncomment(raw, true).len();
-        let comment = &raw[code..];
-        if let Some(note) = comment.strip_prefix('$')
-            && named_after(note)
-            // The encryption check must still recognize a marker after expansion.
-            && !comment.get(..CDN_START.len()).is_some_and(|s| s.eq_ignore_ascii_case(CDN_START))
-        {
+        if let Some(note) = dollar_name(&raw[code..]) {
             out.push_str(&raw[..=code]);
             out.push(' ');
             tail = note;

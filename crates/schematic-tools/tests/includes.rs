@@ -118,12 +118,17 @@ fn a_comment_in_a_selected_section_does_not_become_a_node() {
 
 #[test]
 fn expanding_a_section_preserves_encryption_markers() {
-    for line in ["  $CDNENCSTART_ADV2", "R1 A K 1 $CdnEncStart"] {
-        let section = format!(".lib tt\n.subckt D A K\n{line}\n.ends\n.endl\n");
+    for (body, line) in [
+        (".subckt D A K\n  $CDNENCSTART_ADV2", 2),
+        (".subckt D A K\nR1 A K 1 $CdnEncStart", 2),
+        (".subckt D A K $CDNENCSTART_ADV2", 1),
+    ] {
+        let section = format!(".lib tt\n{body}\n.ends\n.endl\n");
         let library = read(".lib corners tt\n", &[("corners", &section)]).unwrap();
-        let expected = Error::Encrypted { line: 2 };
-        assert_eq!(library.report(None).unwrap_err(), expected, "{line}");
-        assert_eq!(library.extract("D").unwrap_err(), expected, "{line}");
+        assert_eq!(library.model("D").unwrap().nodes, ["A", "K"], "{body}");
+        let expected = Error::Encrypted { line };
+        assert_eq!(library.report(None).unwrap_err(), expected, "{body}");
+        assert_eq!(library.extract("D").unwrap_err(), expected, "{body}");
     }
 }
 
