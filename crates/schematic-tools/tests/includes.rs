@@ -1,27 +1,24 @@
 //! Model files that include others.
 
-use std::collections::BTreeMap;
-
-use schematic_tools::codes;
 use schematic_tools::simulation::Simulation;
 use schematic_tools::spice::{Encoding, Library};
+use schematic_tools::{Error, codes};
 
 const TOP: &str = "* Top\n.include \"sub/core.lib\"\n.subckt A P N\nX1 P N CORE\n.ends\n";
 const CORE: &str = ".lib 'more.lib' tt\n.subckt CORE P N\nM1 P N N N MX\n.ends\n";
 const MORE: &str = ".lib tt\n.model MX NMOS(LEVEL=1)\n.endl\n.lib ff\n.model MF NMOS\n.endl\n";
 
-/// Files by name.
-type Files = BTreeMap<&'static str, String>;
-
-fn files(of: &[(&'static str, &str)]) -> Files {
-    of.iter()
-        .map(|(name, text)| (*name, (*text).to_owned()))
-        .collect()
+fn files(sources: &[(&str, &str)]) -> impl FnMut(&str) -> Option<Vec<u8>> {
+    move |name| {
+        sources
+            .iter()
+            .find(|(path, _)| *path == name)
+            .map(|(_, text)| text.as_bytes().to_vec())
+    }
 }
 
-fn read(top: &str, files: &Files) -> Result<Library, String> {
-    let mut open = |name: &str| files.get(name).map(|text| text.clone().into_bytes());
-    Library::read_with(top.as_bytes(), &mut open).map_err(|e| e.to_string())
+fn read(top: &str, sources: &[(&str, &str)]) -> Result<Library, String> {
+    Library::read_with(top.as_bytes(), &mut files(sources)).map_err(|e| e.to_string())
 }
 
 #[test]
@@ -97,7 +94,7 @@ fn a_binary_header_cannot_hide_before_a_selected_section() {
 fn quoted_paths_and_hspice_section_comments_survive_expansion() {
     let top = ".include \"vendor; rev $2.lib\" ; ignore\n.lib corners tt\n";
     let part = ".lib tt $typical\n.model CT D\n.endl\n.lib ff\n.model CF D\n.endl\n";
-    let all = files(&[("vendor; rev $2.lib", ".model DX D"), ("corners", part)]);
+    let all = [("vendor; rev $2.lib", ".model DX D"), ("corners", part)];
     let plain = Library::parse(top).unwrap();
     assert_eq!(plain.includes(), ["vendor; rev $2.lib", "corners"]);
     let expanded = read(top, &all).unwrap();
@@ -109,7 +106,7 @@ fn quoted_paths_and_hspice_section_comments_survive_expansion() {
 fn a_comment_in_a_selected_section_does_not_become_a_node() {
     let top = ".lib corners tt\n.subckt A P $G_DGND\nX1 P $G_DGND CORE\n.ends\n";
     let section = ".lib tt $typical\n.subckt CORE P N $ports\nR1 P N 1\n.ends\n.EnDl; done\n";
-    let all = files(&[("corners", section)]);
+    let all = [("corners", section)];
     let library = read(top, &all).unwrap();
     assert_eq!(library.model("A").unwrap().nodes, ["P", "$G_DGND"]);
     assert_eq!(library.model("CORE").unwrap().nodes, ["P", "N"]);
@@ -120,10 +117,21 @@ fn a_comment_in_a_selected_section_does_not_become_a_node() {
 }
 
 #[test]
+fn expanding_a_section_preserves_encryption_markers() {
+    for line in ["  $CDNENCSTART_ADV2", "R1 A K 1 $CdnEncStart"] {
+        let section = format!(".lib tt\n.subckt D A K\n{line}\n.ends\n.endl\n");
+        let library = read(".lib corners tt\n", &[("corners", &section)]).unwrap();
+        let expected = Error::Encrypted { line: 2 };
+        assert_eq!(library.report(None).unwrap_err(), expected, "{line}");
+        assert_eq!(library.extract("D").unwrap_err(), expected, "{line}");
+    }
+}
+
+#[test]
 fn a_model_finds_what_it_needs_in_included_files() {
-    let all = files(&[("sub/core.lib", CORE), ("sub/more.lib", MORE)]);
+    let all = [("sub/core.lib", CORE), ("sub/more.lib", MORE)];
     let library = read(TOP, &all).unwrap();
-    assert_eq!(library.includes(), Vec::<String>::new());
+    assert_eq!(library.includes(), [] as [String; 0]);
     let text = library.extract("A").unwrap();
     assert!(
         text.contains(".subckt CORE") && text.contains(".model MX"),
@@ -136,14 +144,15 @@ fn a_model_finds_what_it_needs_in_included_files() {
         model: "A".to_owned(),
         ..Simulation::default()
     };
-    let mut open = |name: &str| all.get(name).map(|text| text.clone().into_bytes());
-    simulation.take_in(TOP.as_bytes(), &mut open).unwrap();
+    simulation
+        .take_in(TOP.as_bytes(), &mut files(&all))
+        .unwrap();
     assert_eq!(simulation.text, text);
 }
 
 #[test]
 fn a_file_that_is_not_given_stays_an_include_and_is_named() {
-    let library = read(TOP, &Files::new()).unwrap();
+    let library = read(TOP, &[]).unwrap();
     assert_eq!(library.includes(), ["sub/core.lib"]);
     let notes = library.check();
     assert!(
@@ -169,7 +178,7 @@ fn a_file_that_is_not_given_stays_an_include_and_is_named() {
 fn a_file_that_two_others_include_comes_in_once() {
     let base = ".model DX D(IS=1f)\n";
     let part = ".include base.lib\n";
-    let all = files(&[("base.lib", base), ("a.lib", part), ("b.lib", part)]);
+    let all = [("base.lib", base), ("a.lib", part), ("b.lib", part)];
     let library = read(".include a.lib\n.include b.lib\n", &all).unwrap();
     assert_eq!(library.models().len(), 1);
     assert_eq!(library.check(), []);
@@ -177,10 +186,10 @@ fn a_file_that_two_others_include_comes_in_once() {
 
 #[test]
 fn files_that_include_each_other_and_missing_sections_end_with_an_error() {
-    let ring = files(&[("a.lib", ".include b.lib\n"), ("b.lib", ".include a.lib\n")]);
+    let ring = [("a.lib", ".include b.lib\n"), ("b.lib", ".include a.lib\n")];
     let error = read(".include a.lib\n", &ring).unwrap_err();
     assert!(error.contains("a.lib includes itself"), "{error}");
-    let error = read(".lib more.lib ss\n", &files(&[("more.lib", MORE)])).unwrap_err();
+    let error = read(".lib more.lib ss\n", &[("more.lib", MORE)]).unwrap_err();
     assert!(error.contains("no library section ss"), "{error}");
     let deep: Vec<String> = (0..40).map(|n| format!("{n}.lib")).collect();
     let mut open = |name: &str| {

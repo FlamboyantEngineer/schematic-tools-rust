@@ -218,6 +218,15 @@ impl Line {
         words(&self.text)
     }
 
+    /// Passes over directives can skip tokenizing the much more numerous device lines.
+    fn directive_words(&self) -> Vec<&str> {
+        if self.text.starts_with(char::is_alphanumeric) {
+            Vec::new()
+        } else {
+            self.words()
+        }
+    }
+
     /// Where a word of `text` is in the file; `None` when it goes over several lines.
     fn place(&self, word: &str) -> Option<Range<usize>> {
         let at = offset(&self.text, word);
@@ -461,14 +470,19 @@ fn named_after(rest: &str) -> bool {
     rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')
 }
 
+const CDN_START: &str = "$cdnencstart";
+
 /// A section loses its delimiters when it is extracted or included. In the resulting
 /// file '$note' would be a node, whereas '$ note' is still a comment.
 fn push_line(out: &mut String, raw: &str, leaving_section: bool) {
     let mut tail = raw;
     if leaving_section && !raw.trim_start().starts_with('*') {
         let code = uncomment(raw, true).len();
-        if let Some(note) = raw[code..].strip_prefix('$')
+        let comment = &raw[code..];
+        if let Some(note) = comment.strip_prefix('$')
             && named_after(note)
+            // The encryption check must still recognize a marker after expansion.
+            && !comment.get(..CDN_START.len()).is_some_and(|s| s.eq_ignore_ascii_case(CDN_START))
         {
             out.push_str(&raw[..=code]);
             out.push(' ');
@@ -661,7 +675,7 @@ impl Library {
         let mut known: HashMap<String, usize> = HashMap::new();
         let mut open: Option<(usize, String)> = None;
         for i in 0..self.lines.len() {
-            let words = self.lines[i].words();
+            let words = self.lines[i].directive_words();
             match directive(&words).as_str() {
                 ".lib" => {
                     open = match words.as_slice() {
@@ -718,7 +732,7 @@ impl Library {
         let mut open: Vec<usize> = Vec::new();
         let mut first: HashMap<String, usize> = HashMap::new();
         for (at, line) in self.lines.iter().enumerate() {
-            let words = line.words();
+            let words = line.directive_words();
             let lines = (line.span.0 + 1, line.span.1 + 1);
             let (kind, nodes, params, optional) = match directive(&words).as_str() {
                 ".subckt" if words.len() > 1 => {
@@ -1029,7 +1043,7 @@ impl Library {
                 while let Some(m) = subcircuits.next_if(|m| m.lines.0 <= at) {
                     inside = inside.max(m.lines.1);
                 }
-                let head = directive(&l.words());
+                let head = directive(&l.directive_words());
                 at > inside
                     && (is_param(&head)
                         || head.starts_with(".opt")
@@ -1180,28 +1194,23 @@ impl Library {
         };
         let after = self.reread(&text)?;
         let is = |p: &&(String, String)| p.0.eq_ignore_ascii_case(param);
-        let others = |m: &Model| -> Vec<(String, String)> {
-            m.params.iter().filter(|p| !is(p)).cloned().collect()
-        };
-        let same = after.models.len() == self.models.len()
-            && self
-                .models
-                .iter()
-                .zip(&after.models)
-                .enumerate()
-                .all(|(i, (a, b))| {
-                    let params = if i == id {
-                        b.params.iter().filter(is).any(|p| p.1 == value) && others(a) == others(b)
-                    } else {
-                        a.params == b.params
-                    };
-                    params && a.name == b.name && a.kind == b.kind && a.nodes == b.nodes
-                })
-            && self
-                .scopes
-                .iter()
-                .map(|s| &s.optional)
-                .eq(after.scopes.iter().map(|s| &s.optional));
+        let other = |p: &&(String, String)| !is(p);
+        let same = self.models_match(&after, |i, a, b| {
+            let params = if i == id {
+                b.params.iter().filter(is).any(|p| p.1 == value)
+                    && a.params
+                        .iter()
+                        .filter(other)
+                        .eq(b.params.iter().filter(other))
+            } else {
+                a.params == b.params
+            };
+            params && a.name == b.name
+        }) && self
+            .scopes
+            .iter()
+            .map(|s| &s.optional)
+            .eq(after.scopes.iter().map(|s| &s.optional));
         if !same {
             return Err(self.damaged(id));
         }
@@ -1235,7 +1244,7 @@ impl Library {
         let mut found: Vec<(&Line, &str)> = Vec::new();
         let mut open: Vec<usize> = Vec::new();
         for line in &self.lines {
-            let words = line.words();
+            let words = line.directive_words();
             if let Some(m) = line.model {
                 if models.contains(&m) {
                     found.push((line, words[1]));
@@ -1270,25 +1279,32 @@ impl Library {
                 && b.1.trim_matches(quotes) == new;
             a.0 == b.0 && (a.1 == b.1 || renamed)
         };
-        let targets = |l: &Self| -> Vec<Option<usize>> { l.uses.iter().map(|u| u.model).collect() };
-        let same = after.models.len() == self.models.len()
-            && self
-                .models
-                .iter()
-                .zip(&after.models)
-                .enumerate()
-                .all(|(i, (a, b))| {
-                    let name = if models.contains(&i) { new } else { &a.name };
-                    let params = a.params.len() == b.params.len()
-                        && a.params.iter().zip(&b.params).all(same_param);
-                    b.name == name && a.kind == b.kind && a.nodes == b.nodes && params
-                })
-            && targets(self) == targets(&after);
+        let same = self.models_match(&after, |i, a, b| {
+            let name = if models.contains(&i) { new } else { &a.name };
+            b.name == name
+                && a.params.len() == b.params.len()
+                && a.params.iter().zip(&b.params).all(same_param)
+        }) && self
+            .uses
+            .iter()
+            .map(|u| u.model)
+            .eq(after.uses.iter().map(|u| u.model));
         if !same {
             return Err(self.damaged(id));
         }
         *self = after;
         Ok(())
+    }
+
+    /// An edit may change names and parameters, but must leave the same devices and nodes.
+    fn models_match(&self, after: &Self, allowed: impl Fn(usize, &Model, &Model) -> bool) -> bool {
+        self.models.len() == after.models.len()
+            && self
+                .models
+                .iter()
+                .zip(&after.models)
+                .enumerate()
+                .all(|(i, (a, b))| a.kind == b.kind && a.nodes == b.nodes && allowed(i, a, b))
     }
 
     fn damaged(&self, model: usize) -> Error {
@@ -1395,7 +1411,7 @@ impl Library {
     pub fn encryption_error(&self) -> Option<Error> {
         let i = (0..self.ranges.len()).find(|i| {
             let line = self.raw(*i).to_ascii_lowercase();
-            line.contains("$cdnencstart")
+            line.contains(CDN_START)
                 || line.contains("ltspice encrypted")
                 || line.trim_start().starts_with(".prot")
         })?;
@@ -1412,7 +1428,7 @@ impl Library {
         let mut inside = 0usize;
         let mut temperatures = Vec::new();
         for line in &self.lines {
-            match directive(&line.words()).as_str() {
+            match directive(&line.directive_words()).as_str() {
                 ".subckt" => inside += 1,
                 ".ends" => inside = inside.saturating_sub(1),
                 ".temp" if inside == 0 => {
@@ -1441,7 +1457,7 @@ impl Library {
         let mut open: Vec<(usize, &str)> = Vec::new();
         for line in &self.lines {
             let at = line.span.0 + 1;
-            let words = line.words();
+            let words = line.directive_words();
             match directive(&words).as_str() {
                 ".subckt" => match words.get(1) {
                     Some(name) => open.push((at, name)),

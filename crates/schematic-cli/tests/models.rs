@@ -2,28 +2,21 @@
 
 mod fixture;
 
-use std::process::Command;
-
 #[test]
 fn refuses_encrypted_models_before_printing_them() {
     let job = fixture::Dir::new();
-    let path = job.0.join("locked.lib");
-    std::fs::write(
-        &path,
+    job.write(
+        "locked.lib",
         ".subckt SAMPLE a b\n$CDNENCSTART_ADV2\n.ends SAMPLE\n",
-    )
-    .unwrap();
-    let results = [vec![], vec!["--extract", "SAMPLE"]].map(|flags| {
-        Command::new(env!("CARGO_BIN_EXE_schtool"))
-            .arg("models")
-            .arg(&path)
-            .args(flags)
-            .output()
-            .unwrap()
-    });
-    for result in results {
-        assert!(!result.status.success());
-        assert_eq!(result.stdout, b"");
-        assert!(String::from_utf8_lossy(&result.stderr).contains("encrypted"));
+    );
+    let path = job.0.join("locked.lib");
+    let name = path.to_str().unwrap();
+    for args in [
+        &["models", name][..],
+        &["models", name, "--extract", "SAMPLE"],
+    ] {
+        let (out, err) = job.run(1, args);
+        assert_eq!(out, "", "{args:?}");
+        assert!(err.contains("encrypted"), "{args:?}: {err}");
     }
 }

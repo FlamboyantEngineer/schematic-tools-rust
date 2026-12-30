@@ -4,16 +4,12 @@ mod fixture;
 
 use fixture::Dir;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 const PINS: &str = "pins = [{ numbers = [\"1\"], name = \"A\", kind = \"passive\" }, \
                     { numbers = [\"2\"], name = \"K\", kind = \"passive\" }]\n";
 
 impl Dir {
-    fn write(&self, name: &str, bytes: impl AsRef<[u8]>) {
-        std::fs::write(self.0.join(name), bytes).unwrap();
-    }
-
     fn read(&self, name: &str) -> String {
         std::fs::read_to_string(self.0.join(name)).unwrap()
     }
@@ -27,31 +23,16 @@ impl Dir {
         let text = format!("name = \"P{name}\"\n{PINS}[simulation]\n{simulation}\n");
         self.write(&format!("{name}.toml"), text);
     }
-
-    /// Runs `schtool`: its exit code, output and messages.
-    fn run(&self, args: &[&str]) -> (i32, String, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_schtool"))
-            .args(args)
-            .current_dir(&self.0)
-            .output()
-            .unwrap();
-        let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
-        (
-            out.status.code().unwrap(),
-            text(out.stdout),
-            text(out.stderr),
-        )
-    }
 }
 
-const BOTH_LIBRARIES: &[&str] = &[
-    "symbol",
-    "a.toml",
-    "--kicad",
-    "P.kicad_sym",
-    "--altium",
-    "P.SchLib",
-];
+fn both_libraries<'a>(spec: &'a str, altium: &'a str) -> [&'a str; 6] {
+    ["symbol", spec, "--kicad", "P.kicad_sym", "--altium", altium]
+}
+
+fn replace_two_parts(kicad: &str) -> [&str; 6] {
+    ["symbol", "a.toml", "b.toml", "--kicad", kicad, "--replace"]
+}
+
 const VENDOR: &str = "* Vendor\n.model DX D(IS=1e-14 RS=5)\n.model DY D(IS=2e-14)\n";
 
 #[test]
@@ -59,10 +40,10 @@ fn a_model_file_that_is_read_stays() {
     let d = Dir::new();
     d.write("DX.mdl", VENDOR);
     d.part("a", "model = \"DX\"\nfile = \"DX.mdl\"");
-    let replace = [BOTH_LIBRARIES, &["--replace"]].concat();
-    for args in [BOTH_LIBRARIES, &replace] {
-        let (code, out, err) = d.run(args);
-        assert_eq!(code, 0, "{err}");
+    let both = both_libraries("a.toml", "P.SchLib");
+    let replace = [both.as_slice(), &["--replace"]].concat();
+    for args in [both.as_slice(), &replace] {
+        let (out, _) = d.run(0, args);
         assert!(out.contains("Pa.DX.mdl"), "{out}");
         assert_eq!(d.read("DX.mdl"), VENDOR);
         assert_eq!(
@@ -74,15 +55,7 @@ fn a_model_file_that_is_read_stays() {
     // The other name can be taken by an input too.
     d.write("Pa.DX.mdl", VENDOR);
     d.part("b", "model = \"DY\"\nfile = \"Pa.DX.mdl\"");
-    let (code, _, err) = d.run(&[
-        "symbol",
-        "a.toml",
-        "b.toml",
-        "--kicad",
-        "Q.kicad_sym",
-        "--replace",
-    ]);
-    assert_eq!(code, 1);
+    let (_, err) = d.run(1, &replace_two_parts("Q.kicad_sym"));
     assert!(err.contains("would overwrite"), "{err}");
     assert_eq!(d.read("Pa.DX.mdl"), VENDOR);
     assert!(!d.has("Q.kicad_sym"));
@@ -95,15 +68,8 @@ fn a_symbol_with_its_own_artwork_goes_into_both_libraries() {
         "r.json",
         include_str!("../../../examples/symbols/resistor.json"),
     );
-    let (code, _, err) = d.run(&[
-        "symbol",
-        "r.json",
-        "--kicad",
-        "P.kicad_sym",
-        "--altium",
-        "P.SchLib",
-    ]);
-    assert_eq!((code, err.as_str()), (0, ""));
+    let (_, err) = d.run(0, &both_libraries("r.json", "P.SchLib"));
+    assert_eq!(err, "");
     let kicad = kicad_tools::read_symbol_library("", &d.read("P.kicad_sym")).unwrap();
     let altium = std::fs::read(d.0.join("P.SchLib")).unwrap();
     let altium = altium_tools::read_schlib("", &altium).unwrap();
@@ -126,31 +92,24 @@ fn a_part_does_not_change_the_model_of_another() {
             &format!("model = \"DZ\"\ntext = \".model DZ D(RS=5)\"\nparams = {{ RS = \"{rs}\" }}"),
         );
     }
-    let (code, _, err) = d.run(&[
-        "symbol",
-        "a.toml",
-        "b.toml",
-        "--kicad",
-        "P.kicad_sym",
-        "--replace",
-    ]);
-    assert_eq!(code, 1);
+    let (_, err) = d.run(1, &replace_two_parts("P.kicad_sym"));
     assert!(err.contains("another part of this run"), "{err}");
     assert!(
         !d.has("DZ.mdl") && !d.has("P.kicad_sym"),
         "nothing half done"
     );
 
-    assert_eq!(d.run(&["symbol", "a.toml", "--kicad", "P.kicad_sym"]).0, 0);
+    d.run(0, &["symbol", "a.toml", "--kicad", "P.kicad_sym"]);
     let library = d.read("P.kicad_sym");
-    let (code, _, err) = d.run(&["symbol", "b.toml", "--kicad", "P.kicad_sym"]);
-    assert_eq!(code, 1);
+    let (_, err) = d.run(1, &["symbol", "b.toml", "--kicad", "P.kicad_sym"]);
     assert!(err.contains("DZ.mdl already exists"), "{err}");
     assert_eq!(d.read("DZ.mdl"), ".model DZ D(RS=1)\n");
     assert_eq!(d.read("P.kicad_sym"), library);
 
-    let (code, out, _) = d.run(&["symbol", "b.toml", "--kicad", "P.kicad_sym", "--replace"]);
-    assert_eq!(code, 0);
+    let (out, _) = d.run(
+        0,
+        &["symbol", "b.toml", "--kicad", "P.kicad_sym", "--replace"],
+    );
     assert!(out.contains("model replaced in"), "{out}");
     assert_eq!(d.read("DZ.mdl"), ".model DZ D(RS=2)\n");
 }
@@ -160,15 +119,7 @@ fn nothing_is_written_when_one_library_fails() {
     let d = Dir::new();
     d.write("bad.SchLib", "junk");
     d.write("a.toml", format!("name = \"A\"\n{PINS}"));
-    let (code, _, err) = d.run(&[
-        "symbol",
-        "a.toml",
-        "--kicad",
-        "P.kicad_sym",
-        "--altium",
-        "bad.SchLib",
-    ]);
-    assert_eq!(code, 1);
+    let (_, err) = d.run(1, &both_libraries("a.toml", "bad.SchLib"));
     assert!(err.contains("bad.SchLib"), "{err}");
     assert!(!d.has("P.kicad_sym"));
 }
@@ -178,20 +129,12 @@ fn a_damaged_library_stays_as_it_is() {
     let d = Dir::new();
     d.write("a.toml", format!("name = \"A\"\n{PINS}"));
     d.write("b.toml", format!("name = \"B\"\n{PINS}"));
-    assert_eq!(d.run(&["symbol", "a.toml", "--altium", "P.SchLib"]).0, 0);
+    d.run(0, &["symbol", "a.toml", "--altium", "P.SchLib"]);
     let whole = std::fs::read(d.0.join("P.SchLib")).unwrap();
     let cut = &whole[..whole.len() - 512];
     d.write("P.SchLib", cut);
-    let (code, _, err) = d.run(&[
-        "symbol",
-        "b.toml",
-        "--kicad",
-        "P.kicad_sym",
-        "--altium",
-        "P.SchLib",
-        "--replace",
-    ]);
-    assert_eq!(code, 1);
+    let both = both_libraries("b.toml", "P.SchLib");
+    let (_, err) = d.run(1, &[both.as_slice(), &["--replace"]].concat());
     assert!(
         err.contains("P.SchLib: the file is not a readable"),
         "{err}"
@@ -208,12 +151,14 @@ fn what_a_library_does_not_hold_is_said() {
         d.write("a.toml", format!("{head}{fields}\n{PINS}"));
     };
     write("fields = { MPN = \"M1\" }");
-    let (code, _, err) = d.run(BOTH_LIBRARIES);
-    assert_eq!((code, &*err), (0, ""));
+    let (_, err) = d.run(0, &both_libraries("a.toml", "P.SchLib"));
+    assert_eq!(err, "");
     // Neither a field that KiCad takes for its own, nor one that only the old symbol has.
     write("fields = { description = \"two\" }");
-    let (code, _, err) = d.run(&["symbol", "a.toml", "--kicad", "P.kicad_sym", "--replace"]);
-    assert_eq!(code, 0, "{err}");
+    let (_, err) = d.run(
+        0,
+        &["symbol", "a.toml", "--kicad", "P.kicad_sym", "--replace"],
+    );
     let lines: Vec<&str> = err.lines().filter(|l| l.contains("KiCad: ")).collect();
     assert_eq!(lines.len(), 2, "{err}");
     for field in ["\"description\"", "\"MPN\""] {
@@ -229,8 +174,7 @@ fn a_pin_past_the_reach_of_altium_is_said() {
     let gaps = "\"-\", ".repeat(7999);
     let units = format!("units = [{{ left = [\"1\", {gaps}\"2\"] }}]");
     d.write("a.toml", format!("name = \"A\"\n{PINS}{units}\n"));
-    let (code, _, err) = d.run(BOTH_LIBRARIES);
-    assert_eq!(code, 0, "{err}");
+    let (_, err) = d.run(0, &both_libraries("a.toml", "P.SchLib"));
     assert!(
         err.contains("2 pin(s) moved to 8.3 m from the origin"),
         "{err}"
@@ -252,18 +196,18 @@ fn a_pin_past_the_reach_of_altium_is_said() {
 fn a_code_page_and_utf_16_are_read() {
     let d = Dir::new();
     d.write("m.lib", b".subckt M A K\nC1 A K 10\xb5\n.ends\n");
-    let (code, out, _) = d.run(&["models", "m.lib", "--extract", "M"]);
-    assert_eq!((code, &*out), (0, ".subckt M A K\nC1 A K 10µ\n.ends\n"));
+    let (out, _) = d.run(0, &["models", "m.lib", "--extract", "M"]);
+    assert_eq!(out, ".subckt M A K\nC1 A K 10µ\n.ends\n");
     d.part("a", "model = \"M\"\nfile = \"m.lib\"");
-    let (code, _, err) = d.run(&["symbol", "a.toml", "--kicad", "P.kicad_sym"]);
-    assert!(code == 0 && err.contains("write u"), "{err}");
+    let (_, err) = d.run(0, &["symbol", "a.toml", "--kicad", "P.kicad_sym"]);
+    assert!(err.contains("write u"), "{err}");
     assert!(d.read("M.ckt").contains("10µ"));
 
     for text in ["\u{feff}.model D1 D(IS=1f)\n", ".model D1 D(IS=1f)\n"] {
         let wide = text.encode_utf16().flat_map(u16::to_le_bytes);
         d.write("u.lib", wide.collect::<Vec<_>>());
-        let (code, out, err) = d.run(&["models", "u.lib"]);
-        assert!(code == 0 && out.contains("D1 (D)"), "{out}{err}");
+        let (out, err) = d.run(0, &["models", "u.lib"]);
+        assert!(out.contains("D1 (D)"), "{out}{err}");
     }
 }
 
@@ -280,15 +224,14 @@ fn arguments_and_failures_give_an_exit_code() {
         &["symbol", "a.toml"],
         &["symbol", "a.toml", "--kicad"],
     ] {
-        let (code, out, err) = d.run(args);
-        assert_eq!((code, &*out), (2, ""), "{args:?}");
+        let (out, err) = d.run(2, args);
+        assert_eq!(out, "", "{args:?}");
         assert!(err.contains("usage"), "{args:?}: {err}");
     }
-    let (code, out, _) = d.run(&["models", "--extract", "D2", "a.lib"]);
-    assert_eq!((code, &*out), (0, ".model D2 D\n"));
+    let (out, _) = d.run(0, &["models", "--extract", "D2", "a.lib"]);
+    assert_eq!(out, ".model D2 D\n");
 
-    let (code, out, err) = d.run(&["models", "missing model.lib", "a.lib"]);
-    assert_eq!(code, 1);
+    let (out, err) = d.run(1, &["models", "missing model.lib", "a.lib"]);
     assert!(
         out.contains("D1 (D)") && err.contains("missing model.lib"),
         "{out}{err}"
@@ -298,12 +241,12 @@ fn arguments_and_failures_give_an_exit_code() {
         "enc.lib",
         ".subckt E 1 2\n$CDNENCSTART\nabc\n$CDNENCFINISH\n.ends\n",
     );
-    let (code, out, err) = d.run(&["models", "enc.lib", "--extract", "E"]);
-    assert_eq!((code, &*out), (1, ""));
+    let (out, err) = d.run(1, &["models", "enc.lib", "--extract", "E"]);
+    assert_eq!(out, "");
     assert!(err.contains("encrypted"), "{err}");
     // It keeps no other file from being listed.
-    let (code, out, err) = d.run(&["models", "enc.lib", "a.lib"]);
-    assert!(code == 1 && err.contains("enc.lib: line 2: "), "{err}");
+    let (out, err) = d.run(1, &["models", "enc.lib", "a.lib"]);
+    assert!(err.contains("enc.lib: line 2: "), "{err}");
     assert!(
         out.starts_with("a.lib: ") && !out.contains("SUBCKT"),
         "{out}"
@@ -311,8 +254,7 @@ fn arguments_and_failures_give_an_exit_code() {
 
     let json = "{\"name\":\"D2\",\"pins\":[{\"numbers\":[\"1\"],\"kind\":\"input\"}]}";
     d.write("up.JSON", json);
-    let (code, _, err) = d.run(&["symbol", "up.JSON", "--kicad", "B.kicad_sym"]);
-    assert_eq!(code, 0, "{err}");
+    d.run(0, &["symbol", "up.JSON", "--kicad", "B.kicad_sym"]);
 }
 
 #[test]
@@ -321,9 +263,9 @@ fn a_closed_pipe_ends_quietly() {
     // More than a pipe holds.
     let many = ".model D D(IS=1f)\n".repeat(5000);
     d.write("big.lib", many);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_schtool"))
+    let mut child = d
+        .command()
         .args(["models", "big.lib"])
-        .current_dir(&d.0)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -349,12 +291,10 @@ fn vendor_files(d: &Dir) {
 fn files_that_a_model_file_includes_are_read_from_its_folder() {
     let d = Dir::new();
     vendor_files(&d);
-    let (code, out, err) = d.run(&["models", "top.lib", "--extract", "W", "--strict"]);
-    assert_eq!(code, 0, "{err}");
+    let (out, _) = d.run(0, &["models", "top.lib", "--extract", "W", "--strict"]);
     assert!(out.contains(".model DX D(IS=1f)"), "{out}");
     d.part("Pa", "model = 'W'\nfile = 'top.lib'");
-    let (code, _, err) = d.run(&["symbol", "Pa.toml", "--kicad", "P.kicad_sym"]);
-    assert_eq!(code, 0, "{err}");
+    d.run(0, &["symbol", "Pa.toml", "--kicad", "P.kicad_sym"]);
     assert!(d.read("W.ckt").contains(".model DX"));
 }
 
@@ -368,18 +308,19 @@ fn models_are_listed_as_data() {
         "[IBIS Ver] 4.2\n[Component] MCU\n[Pin] signal_name model_name\n1 PA0 m33\n[Model] m33\n\
          Model_type I/O\n[End]\n",
     );
-    let (code, out, _) = d.run(&["models", "part.ibs", "good.lib"]);
-    assert_eq!(code, 0);
+    let (out, _) = d.run(0, &["models", "part.ibs", "good.lib"]);
     assert!(
         out.contains("MCU: 1 pins") && out.contains("1 PA0: m33 (I/O)"),
         "{out}"
     );
     assert!(out.contains("DX (D): A K"), "{out}");
 
-    let (code, out, _) = d.run(&[
-        "models", "good.lib", "bad.lib", "part.ibs", "none.lib", "--json",
-    ]);
-    assert_eq!(code, 1);
+    let (out, _) = d.run(
+        1,
+        &[
+            "models", "good.lib", "bad.lib", "part.ibs", "none.lib", "--json",
+        ],
+    );
     let all: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(all[0]["file"], "good.lib");
     assert_eq!(all[0]["format"], "spice");
@@ -402,13 +343,12 @@ fn a_model_that_does_not_simulate_fails_a_strict_run() {
     let d = Dir::new();
     d.write("bad.lib", ".subckt W A K\nX1 A K NONE\n.ends\n");
     d.write("odd.lib", ".subckt W A K\nC1 A K 10µ\n.ends\n");
-    let (code, out, _) = d.run(&["models", "bad.lib"]);
-    assert_eq!(code, 0);
+    let (out, _) = d.run(0, &["models", "bad.lib"]);
     assert!(out.contains("error, line 1: W uses NONE"), "{out}");
-    let (code, _, err) = d.run(&["models", "bad.lib", "--strict"]);
-    assert!(code == 1 && err.contains("do not simulate"), "{err}");
-    let (code, out, _) = d.run(&["models", "odd.lib", "--strict"]);
-    assert!(code == 0 && out.contains("warning, line 2"), "{out}");
+    let (_, err) = d.run(1, &["models", "bad.lib", "--strict"]);
+    assert!(err.contains("do not simulate"), "{err}");
+    let (out, _) = d.run(0, &["models", "odd.lib", "--strict"]);
+    assert!(out.contains("warning, line 2"), "{out}");
 }
 
 #[test]
@@ -427,45 +367,27 @@ fn a_symbol_names_its_model_from_the_project() {
     d.part("a", "model = 'DX'\ntext = '.model DX D(IS=1f)'");
     let library = "demo/lib/A.kicad_sym";
     let whole = std::path::absolute(d.0.join(library)).unwrap();
-    let runs: &[(&[&str], &str)] = &[
+    let runs: &[(&str, &[&str], &str)] = &[
+        (whole.to_str().unwrap(), &[], "lib/DX.mdl"),
+        (library, &["--replace"], "lib/DX.mdl"),
         (
-            &["symbol", "a.toml", "--kicad", whole.to_str().unwrap()],
+            "scripts/../demo/lib/A.kicad_sym",
+            &["--replace"],
             "lib/DX.mdl",
         ),
         (
-            &["symbol", "a.toml", "--kicad", library, "--replace"],
-            "lib/DX.mdl",
-        ),
-        (
-            &[
-                "symbol",
-                "a.toml",
-                "--kicad",
-                "scripts/../demo/lib/A.kicad_sym",
-                "--replace",
-            ],
-            "lib/DX.mdl",
-        ),
-        (
-            &[
-                "symbol",
-                "a.toml",
-                "--kicad",
-                library,
-                "--project",
-                "scripts",
-                "--replace",
-            ],
+            library,
+            &["--project", "scripts", "--replace"],
             "../demo/lib/DX.mdl",
         ),
     ];
-    for &(args, expected) in runs {
-        let (code, _, err) = d.run(args);
-        assert_eq!(code, 0, "{args:?}: {err}");
+    for &(output, flags, expected) in runs {
+        let base = ["symbol", "a.toml", "--kicad", output];
+        let args = [base.as_slice(), flags].concat();
+        d.run(0, &args);
         assert_eq!(stored(library), expected, "{args:?}");
     }
     // Without a project, from the current folder.
-    let (code, _, err) = d.run(&["symbol", "a.toml", "--kicad", "scripts/B.kicad_sym"]);
-    assert_eq!(code, 0, "{err}");
+    d.run(0, &["symbol", "a.toml", "--kicad", "scripts/B.kicad_sym"]);
     assert_eq!(stored("scripts/B.kicad_sym"), "scripts/DX.mdl");
 }
