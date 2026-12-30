@@ -116,6 +116,14 @@ fn a_comment_in_a_selected_section_does_not_become_a_node() {
     assert_eq!(library.extract("CORE").unwrap(), extracted);
 }
 
+fn assert_encrypted_model(library: &Library, line: usize, source: &str) {
+    assert_eq!(library.model("D").unwrap().nodes, ["A", "K"], "{source}");
+    let expected = Error::Encrypted { line };
+    assert_eq!(library.report(None).unwrap_err(), expected, "{source}");
+    assert_eq!(library.extract("D").unwrap_err(), expected, "{source}");
+    assert_eq!(library.check()[0].code, codes::SPICE_ENCRYPTED, "{source}");
+}
+
 #[test]
 fn expanding_a_section_preserves_encryption_markers() {
     for (body, line) in [
@@ -125,10 +133,35 @@ fn expanding_a_section_preserves_encryption_markers() {
     ] {
         let section = format!(".lib tt\n{body}\n.ends\n.endl\n");
         let library = read(".lib corners tt\n", &[("corners", &section)]).unwrap();
-        assert_eq!(library.model("D").unwrap().nodes, ["A", "K"], "{body}");
-        let expected = Error::Encrypted { line };
-        assert_eq!(library.report(None).unwrap_err(), expected, "{body}");
-        assert_eq!(library.extract("D").unwrap_err(), expected, "{body}");
+        assert_encrypted_model(&library, line, body);
+    }
+}
+
+#[test]
+fn active_directives_keep_their_markers_even_when_replaced() {
+    let model = ".subckt D A K\n.ends\n";
+    for (top, line) in [
+        (".include part.lib $CDNENCSTART\n", 1),
+        (
+            ".include part.lib\n.include part.lib ; LTspice encrypted\n",
+            3,
+        ),
+    ] {
+        let library = read(top, &[("part.lib", model)]).unwrap();
+        assert_eq!(library.includes(), [] as [String; 0]);
+        assert_encrypted_model(&library, line, top);
+    }
+    for (header, end, line) in [
+        (".lib tt $CDNENCSTART_ADV2", ".endl", 1),
+        (".lib tt", ".endl tt ; LTspice encrypted", 3),
+    ] {
+        let section = format!("{header}\n{model}{end}\n.lib ff\n{model}.endl\n");
+        let sources = [("corners", section.as_str())];
+        let library = read(".lib corners tt\n", &sources).unwrap();
+        assert_encrypted_model(&library, line, &section);
+        let other = read(".lib corners ff\n", &sources).unwrap();
+        assert_eq!(other.text(), model);
+        assert_eq!(other.check(), []);
     }
 }
 

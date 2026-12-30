@@ -124,11 +124,16 @@ fn a_plain_element_takes_nothing_from_a_file() {
     let mut simulation = Simulation {
         element: "R".into(),
         file: "parts.lib".into(),
+        pins: ["+", "-"]
+            .map(|node| (node.to_owned(), String::new()))
+            .into(),
         params: [("value".to_owned(), "4k7".to_owned())].into(),
         ..Simulation::default()
     };
     simulation.take_in(FILE.as_bytes(), &mut |_| None).unwrap();
     assert_eq!(simulation.text, "");
+    let (model, _) = simulation.resolve(&SymbolSpec::default()).unwrap();
+    assert_eq!(model.params, [("r".to_owned(), "4k7".to_owned())]);
 }
 
 #[test]
@@ -304,6 +309,7 @@ fn the_bulk_of_a_transistor_with_three_pins_goes_to_its_source() {
     assert_eq!(library.check(), []);
     let wrapper = library.model("BSS1").unwrap();
     assert_eq!(wrapper.nodes, ["D", "G", "S"]);
+    assert_eq!(model.params, [], "VTO belongs only to the enclosed .model");
     assert!(model.text.contains("M1 D G S S BSS1_M"), "{}", model.text);
     assert!(
         model.text.contains(".model BSS1_M NMOS(LEVEL=3 VTO=1.2)"),
@@ -316,6 +322,7 @@ fn the_bulk_of_a_transistor_with_three_pins_goes_to_its_source() {
 fn an_open_bulk_is_pointed_out() {
     let (model, warnings) = mosfet("");
     assert_eq!(model.kind, "NMOS");
+    assert_eq!(model.params, []);
     let codes: Vec<&str> = warnings.iter().map(|w| &w.code[..]).collect();
     assert_eq!(codes, [codes::BULK_OPEN]);
 }

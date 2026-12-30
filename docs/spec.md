@@ -182,7 +182,8 @@ description from `SchSymbol::description` of `ecad-model`; an empty one or `~` d
 - The result holds the chosen model and what it uses, no more.
 - A MOSFET `.model` (`NMOS`, `PMOS`) has a fourth node, the bulk `B`. Most packages tie it to the source:
   give `B` the pin of `S`. A pin map cannot have a pin twice, so the text then gets a subcircuit with the
-  name of the model and the nodes `D G S` around it. An open bulk gives a warning.
+  name of the model and the nodes `D G S` around it. Its parameters stay on the enclosed `.model`
+  alone. An open bulk gives a warning.
 - Encrypted models are refused, and so is a model that several HSPICE `.lib` sections define.
 - What is the number of one pin and the name of another means the number, with a warning.
 - A `µ` in a value gives a warning, since not every simulator reads it as micro. So does U+FFFD, the
@@ -227,7 +228,9 @@ their includes are checked for binary headers before selecting a library section
   below the folder of the file that names it. A section argument also identifies an unquoted file
   with no extension. HSPICE section headers allow trailing comments. When a section is included or
   extracted, a comment such as `$ports` becomes `$ ports` so it remains a comment outside the
-  section. `Library::with_includes` expands includes on a library already read.
+  section. Encryption markers on replaced include lines or the selected section's delimiters
+  stay in the expanded text as comments. Markers in skipped sections do not come along.
+  `Library::with_includes` expands includes on a library already read.
   The caller opens the files. A file comes in once. What is
   not given stays an include, with an error in `check`. Refused: files that include each other in a circle,
   more than 16 deep, more than 1024 files or 64 MiB together, and a section that is not there.

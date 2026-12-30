@@ -14,6 +14,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::slice::from_ref;
+use std::sync::OnceLock;
 
 use ecad_model::Diagnostic;
 use serde::{Deserialize, Serialize};
@@ -280,6 +281,8 @@ pub struct Library {
     encoding: Encoding,
     /// Byte range of each line, without its end.
     ranges: Vec<Range<usize>>,
+    /// Reporting, extraction and checks share one scan of the original lines.
+    encrypted: OnceLock<Option<usize>>,
     lines: Vec<Line>,
     models: Vec<Model>,
     /// One for each of `models`.
@@ -467,6 +470,13 @@ fn uncomment(line: &str, hspice: bool) -> &str {
 
 const CDN_START: &str = "$cdnencstart";
 
+fn encryption_marker(raw: &str) -> bool {
+    let line = raw.to_ascii_lowercase();
+    line.contains(CDN_START)
+        || line.contains("ltspice encrypted")
+        || line.trim_start().starts_with(".prot")
+}
+
 /// A possible PSpice node after `$`. An encryption marker stays a comment
 /// even after expansion removes the HSPICE section delimiters.
 fn dollar_name(text: &str) -> Option<&str> {
@@ -571,6 +581,7 @@ impl Library {
         crate::check_model_text(&text)?;
         let mut library = Self {
             ranges: line_ranges(&text),
+            encrypted: OnceLock::new(),
             text: text.into_owned(),
             encoding,
             lines: Vec::new(),
@@ -1413,13 +1424,9 @@ impl Library {
     /// [`Error::Encrypted`] with the first encryption marker, if there is one. Check before using a
     /// model or printing its text.
     pub fn encryption_error(&self) -> Option<Error> {
-        let i = (0..self.ranges.len()).find(|i| {
-            let line = self.raw(*i).to_ascii_lowercase();
-            line.contains(CDN_START)
-                || line.contains("ltspice encrypted")
-                || line.trim_start().starts_with(".prot")
-        })?;
-        Some(Error::Encrypted { line: i + 1 })
+        self.encrypted
+            .get_or_init(|| (0..self.ranges.len()).find(|&i| encryption_marker(self.raw(i))))
+            .map(|i| Error::Encrypted { line: i + 1 })
     }
 
     /// The lines of the file that a model taken out goes without although they can change its
