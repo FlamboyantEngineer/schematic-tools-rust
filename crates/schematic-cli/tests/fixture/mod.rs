@@ -2,6 +2,7 @@
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub struct Dir(pub PathBuf, Option<File>);
@@ -43,6 +44,29 @@ impl Dir {
         let job = std::env::temp_dir().join(format!("schtool-{pid}-{id}-{nonce}"));
         fs::create_dir(&job).unwrap();
         Self(job, None)
+    }
+
+    pub fn write(&self, name: &str, bytes: impl AsRef<[u8]>) {
+        fs::write(self.0.join(name), bytes).unwrap();
+    }
+
+    pub fn command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_schtool"));
+        cmd.current_dir(&self.0);
+        cmd
+    }
+
+    #[track_caller]
+    pub fn run(&self, expected: i32, args: &[&str]) -> (String, String) {
+        let result = self.command().args(args).output().unwrap();
+        let out = String::from_utf8(result.stdout).unwrap();
+        let err = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(expected),
+            "{args:?}\n{out}\n{err}"
+        );
+        (out, err)
     }
 }
 
