@@ -21,6 +21,18 @@ fn read(top: &str, sources: &[(&str, &str)]) -> Result<Library, String> {
     Library::read_with(top.as_bytes(), &mut files(sources)).map_err(|e| e.to_string())
 }
 
+#[track_caller]
+fn take_in(model: &str, top: &str, sources: &[(&str, &str)]) -> String {
+    let mut simulation = Simulation {
+        model: model.to_owned(),
+        ..Simulation::default()
+    };
+    simulation
+        .take_in(top.as_bytes(), &mut files(sources))
+        .unwrap();
+    simulation.text
+}
+
 #[test]
 fn opening_without_includes_preserves_the_source_and_diagnostics() {
     for encoding in [
@@ -103,6 +115,31 @@ fn quoted_paths_and_hspice_section_comments_survive_expansion() {
 }
 
 #[test]
+fn continued_includes_select_only_the_requested_section() {
+    let top = ".include\r\n* vendor\r\n+ \"sub/core file.lib\"\r\n";
+    let core = ".lib corners.lib\n\n+ tt\n";
+    let sections =
+        ".lib\n+ tt $typical\n.model DX D\n+ IS=1f\n.endl\n+ tt\n.lib ff\n.model DX D\n.endl\n";
+    let sources = [("sub/core file.lib", core), ("sub/corners.lib", sections)];
+    let parsed = Library::parse(top).unwrap();
+    assert_eq!(parsed.includes(), ["sub/core file.lib"]);
+    let library = parsed.with_includes(&mut files(&sources)).unwrap();
+    assert_eq!(library.text(), ".model DX D\n+ IS=1f\n");
+    assert_eq!(library.check(), []);
+    assert_eq!(take_in("DX", top, &sources), library.text());
+
+    let unread = read(top, &sources[..1]).unwrap();
+    assert_eq!(unread.text(), core);
+    assert_eq!(unread.includes(), ["corners.lib"]);
+    assert!(
+        unread
+            .check()
+            .iter()
+            .any(|r| r.code == codes::SPICE_INCLUDE)
+    );
+}
+
+#[test]
 fn a_comment_in_a_selected_section_does_not_become_a_node() {
     let top = ".lib corners tt\n.subckt A P $G_DGND\nX1 P $G_DGND CORE\n.ends\n";
     let section = ".lib tt $typical\n.subckt CORE P N $ports\nR1 P N 1\n.ends\n.EnDl; done\n";
@@ -121,6 +158,7 @@ fn assert_encrypted_model(library: &Library, line: usize, source: &str) {
     let expected = Error::Encrypted { line };
     assert_eq!(library.report(None).unwrap_err(), expected, "{source}");
     assert_eq!(library.extract("D").unwrap_err(), expected, "{source}");
+    assert_eq!(library.extract("absent").unwrap_err(), expected, "{source}");
     assert_eq!(library.check()[0].code, codes::SPICE_ENCRYPTED, "{source}");
 }
 
@@ -142,6 +180,8 @@ fn active_directives_keep_their_markers_even_when_replaced() {
     let model = ".subckt D A K\n.ends\n";
     for (top, line) in [
         (".include part.lib $CDNENCSTART\n", 1),
+        (".include\r+ part.lib $CDNENCSTART\r", 1),
+        (".include\n* LTspice encrypted\n+ part.lib\n", 1),
         (
             ".include part.lib\n.include part.lib ; LTspice encrypted\n",
             3,
@@ -153,6 +193,8 @@ fn active_directives_keep_their_markers_even_when_replaced() {
     }
     for (header, end, line) in [
         (".lib tt $CDNENCSTART_ADV2", ".endl", 1),
+        (".lib\n+ tt $CDNENCSTART_ADV2", ".endl", 1),
+        (".lib tt", ".endl\n+ tt ; LTspice encrypted", 3),
         (".lib tt", ".endl tt ; LTspice encrypted", 3),
     ] {
         let section = format!("{header}\n{model}{end}\n.lib ff\n{model}.endl\n");
@@ -178,14 +220,7 @@ fn a_model_finds_what_it_needs_in_included_files() {
     assert!(library.model("MF").is_none(), "another section");
     assert_eq!(library.check(), []);
 
-    let mut simulation = Simulation {
-        model: "A".to_owned(),
-        ..Simulation::default()
-    };
-    simulation
-        .take_in(TOP.as_bytes(), &mut files(&all))
-        .unwrap();
-    assert_eq!(simulation.text, text);
+    assert_eq!(take_in("A", TOP, &all), text);
 }
 
 #[test]

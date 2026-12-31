@@ -152,6 +152,16 @@ fn only_a_value_that_lost_its_character_is_remarked_on_in_a_symbol() {
         simulation.resolve(&spec).unwrap().1
     };
     assert_eq!(warnings("C1 A B 10u ; at 25\u{fffd}C"), []);
+    for comment in ["; 10µF", "$ 10μF", "; 10 µF"] {
+        assert_eq!(warnings(&format!("C1 A B 10u {comment}")), [], "{comment}");
+    }
+    for value in ["10µ", "10μF", "{10 μF}"] {
+        let line = format!("C1 A B {value}");
+        let notes = warnings(&line);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].code, codes::SPICE_MICRO);
+        assert_eq!(notes[0].line, Some(2));
+    }
     let lost = warnings("C1 A B 10\u{fffd}");
     assert_eq!(lost.len(), 1, "{lost:?}");
     assert!(lost[0].message.contains("lost a character"), "{lost:?}");

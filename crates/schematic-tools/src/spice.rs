@@ -238,6 +238,47 @@ impl Line {
     }
 }
 
+/// Join continuations across blank and comment lines. Include expansion needs
+/// only directives, while the model reader also needs the device lines.
+fn joined_lines(
+    text: &str,
+    ranges: &[Range<usize>],
+    hspice: bool,
+    prefix: &str,
+) -> impl Iterator<Item = Line> {
+    let mut parts = ranges
+        .iter()
+        .enumerate()
+        .filter_map(move |(i, range)| {
+            let raw = text[range.clone()].trim_start();
+            if raw.starts_with('*') {
+                return None;
+            }
+            let code = uncomment(raw, hspice).trim_end();
+            (!code.is_empty()).then_some((i, code))
+        })
+        .peekable();
+    std::iter::from_fn(move || {
+        let (first, code) = parts.find(|(_, code)| code.starts_with(prefix))?;
+        let mut line = Line {
+            span: (first, first),
+            text: code.to_owned(),
+            parts: vec![(0, offset(text, code), code.len())],
+            model: None,
+            section: None,
+        };
+        while let Some((i, part)) = parts.next_if(|(_, part)| part.starts_with('+')) {
+            let more = &part[1..];
+            line.text.push(' ');
+            line.parts
+                .push((line.text.len(), offset(text, more), more.len()));
+            line.text.push_str(more);
+            line.span.1 = i;
+        }
+        Some(line)
+    })
+}
+
 /// The directive in lower case. A device line has none.
 fn directive(words: &[&str]) -> String {
     words
@@ -579,18 +620,19 @@ impl Library {
 
     pub(crate) fn from_text(text: Cow<'_, str>, encoding: Encoding) -> Result<Self, Error> {
         crate::check_model_text(&text)?;
+        let ranges = line_ranges(&text);
+        let lines = joined_lines(&text, &ranges, is_hspice(&text, &ranges), "").collect();
         let mut library = Self {
-            ranges: line_ranges(&text),
+            ranges,
             encrypted: OnceLock::new(),
             text: text.into_owned(),
             encoding,
-            lines: Vec::new(),
+            lines,
             models: Vec::new(),
             scopes: Vec::new(),
             uses: Vec::new(),
             sections: Vec::new(),
         };
-        library.join();
         library.find_sections();
         library.find_models();
         library.find_uses();
@@ -650,38 +692,6 @@ impl Library {
 
     fn raw(&self, line: usize) -> &str {
         &self.text[self.ranges[line].clone()]
-    }
-
-    /// Joins continuation lines and drops comments.
-    fn join(&mut self) {
-        let hspice = is_hspice(&self.text, &self.ranges);
-        let mut lines: Vec<Line> = Vec::new();
-        for i in 0..self.ranges.len() {
-            let raw = self.raw(i);
-            let text = raw.trim_start();
-            if text.is_empty() || text.starts_with('*') {
-                continue;
-            }
-            let at = self.ranges[i].end - text.len();
-            let text = uncomment(text, hspice).trim_end();
-            if let Some(more) = text.strip_prefix('+')
-                && let Some(last) = lines.last_mut()
-            {
-                last.text.push(' ');
-                last.parts.push((last.text.len(), at + 1, more.len()));
-                last.text.push_str(more);
-                last.span.1 = i;
-            } else if !text.is_empty() {
-                lines.push(Line {
-                    span: (i, i),
-                    text: text.to_owned(),
-                    parts: vec![(0, at, text.len())],
-                    model: None,
-                    section: None,
-                });
-            }
-        }
-        self.lines = lines;
     }
 
     /// Finds the sections: `.lib name` with an `.endl` of its own.
@@ -980,10 +990,10 @@ impl Library {
     /// When the file has no such model, is encrypted, or has the model or its parameters in
     /// several sections.
     pub fn extract(&self, name: &str) -> Result<String, Error> {
-        let model = self.place(name)?;
         if let Some(error) = self.encryption_error() {
             return Err(error);
         }
+        let model = self.place(name)?;
         self.one_section(model)?;
         let mut wanted = vec![model];
         let mut seen = HashSet::from([model]);
@@ -1207,7 +1217,7 @@ impl Library {
                 )
             }
         };
-        let after = self.reread(&text)?;
+        let after = Self::from_text(text.into(), self.encoding)?;
         let is = |p: &&(String, String)| p.0.eq_ignore_ascii_case(param);
         let other = |p: &&(String, String)| !is(p);
         let same = self.models_match(&after, |i, a, b| {
@@ -1285,7 +1295,7 @@ impl Library {
         let places: Option<Vec<Range<usize>>> = found.iter().map(|(l, w)| l.place(w)).collect();
         let mut places = places.ok_or_else(|| self.damaged(id))?;
         places.sort_unstable_by_key(|p| p.start);
-        let after = self.reread(&self.with(&places, new))?;
+        let after = Self::from_text(self.with(&places, new).into(), self.encoding)?;
         // A digital interface has the names of its converters as values.
         let quotes = ['"', '\''];
         let same_param = |(a, b): (&(String, String), &(String, String))| {
@@ -1354,8 +1364,13 @@ impl Library {
         ends.into_iter().find(|e| !e.is_empty()).unwrap_or("\n")
     }
 
-    fn reread(&self, text: &str) -> Result<Self, Error> {
-        Self::from_text(Cow::Borrowed(text), self.encoding)
+    /// Reports and symbols need to check the extracted model and keep its text.
+    pub(crate) fn extracted(&self, name: &str) -> Result<Self, Error> {
+        Self::from_text(self.extract(name)?.into(), Encoding::Utf8)
+    }
+
+    pub(crate) fn into_text(self) -> String {
+        self.text
     }
 
     /// What the file has: all its models but those inside a subcircuit, or with a name only that model, its remarks and
@@ -1367,13 +1382,7 @@ impl Library {
         if let Some(error) = self.encryption_error() {
             return Err(error);
         }
-        let (part, text) = match model {
-            Some(name) => {
-                let text = self.extract(name)?;
-                (Some(Self::parse(&text)?), Some(text))
-            }
-            None => (None, None),
-        };
+        let part = model.map(|name| self.extracted(name)).transpose()?;
         let from = part.as_ref().unwrap_or(self);
         let models = from.models.iter().filter(|m| match model {
             Some(name) => m.parent.is_none() && m.name.eq_ignore_ascii_case(name),
@@ -1387,7 +1396,7 @@ impl Library {
             dialect: from.dialect(),
             models: models.cloned().collect(),
             remarks,
-            text,
+            text: part.map(Self::into_text),
         })
     }
 
@@ -1918,8 +1927,9 @@ fn closes_list(text: &str) -> bool {
 fn micro(text: &str) -> Option<&str> {
     let is_micro = |c: char| matches!(c, '\u{b5}' | '\u{3bc}' | char::REPLACEMENT_CHARACTER);
     text.match_indices(is_micro).find_map(|(i, sign)| {
-        let number = text[..i].trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-        (number.len() < i).then(|| &text[number.len()..i + sign.len()])
+        let before = text[..i].trim_end();
+        let number = before.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+        (number.len() < before.len()).then(|| &text[number.len()..i + sign.len()])
     })
 }
 

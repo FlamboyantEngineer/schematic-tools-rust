@@ -15,6 +15,7 @@ mod drawing;
 
 pub use drawing::{Direction, Drawing, Graphic, Paint, Placement, drawing_schema};
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ecad_model::Diagnostic;
@@ -428,12 +429,17 @@ pub fn build_with(spec: &SymbolSpec, style: &Style) -> Result<Symbol, Error> {
     if spec.name.trim().is_empty() {
         return invalid("the symbol has no name".into());
     }
-    // Numbers copied from a table can have blanks around them, which mean nothing.
-    let mut trimmed = spec.clone();
-    for n in trimmed.pins.iter_mut().flat_map(|p| &mut p.numbers) {
-        *n = n.trim().to_owned();
+    // A spec can hold an entire model file. Copy it only if a pin number needs trimming.
+    let mut trimmed = Cow::Borrowed(spec);
+    for (i, pin) in spec.pins.iter().enumerate() {
+        for (j, number) in pin.numbers.iter().enumerate() {
+            let clean = number.trim();
+            if clean.len() != number.len() {
+                clean.clone_into(&mut trimmed.to_mut().pins[i].numbers[j]);
+            }
+        }
     }
-    let spec = &trimmed;
+    let spec = trimmed.as_ref();
     if let Some(drawing) = &spec.drawing {
         drawing.check(spec)?;
     }

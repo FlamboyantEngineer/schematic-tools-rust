@@ -2,8 +2,9 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::ops::Range;
 
-use super::{Encoding, Library, is_section, line_ranges, uncomment, words};
+use super::{Encoding, Library, Line, is_hspice, is_section, joined_lines, line_ranges};
 use crate::{Error, decode_text, model_text};
 
 /// How deep files may include each other.
@@ -55,7 +56,7 @@ impl Library {
     /// # Errors
     /// As [`Self::read_with`].
     pub fn with_includes(
-        self,
+        mut self,
         open: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
     ) -> Result<Self, Error> {
         if self.include_paths().next().is_none() {
@@ -69,7 +70,11 @@ impl Library {
             above: Vec::new(),
             there: HashSet::new(),
         };
-        whole.add(self.text(), "", None)?;
+        let directives = self
+            .lines
+            .drain(..)
+            .filter(|line| line.text.starts_with('.'));
+        whole.add(&self.text, &self.ranges, directives, "", None, false)?;
         drop(self);
         Self::from_text(Cow::Owned(whole.out), Encoding::Utf8)
     }
@@ -90,20 +95,27 @@ struct Whole<'a> {
 
 impl Whole<'_> {
     /// Adds the text of the file `name`, or one section of it.
-    fn add(&mut self, text: &str, name: &str, section: Option<&str>) -> Result<(), Error> {
+    fn add(
+        &mut self,
+        text: &str,
+        ranges: &[Range<usize>],
+        directives: impl Iterator<Item = Line>,
+        name: &str,
+        section: Option<&str>,
+        leaving_section: bool,
+    ) -> Result<(), Error> {
         let mut found = section.is_none();
         // Whether the lines here are wanted.
         let mut open = found;
-        let ranges = line_ranges(text);
-        let hspice = super::is_hspice(text, &ranges);
-        for range in ranges {
-            let raw = &text[range];
-            let code = raw.trim_start();
-            let words = if code.starts_with('.') {
-                words(uncomment(code, hspice))
-            } else {
-                Vec::new()
-            };
+        let mut directives = directives.peekable();
+        let mut next = 0;
+        while next < ranges.len() {
+            let first = next;
+            let line = directives.next_if(|line| line.span.0 == first);
+            let last = line.as_ref().map_or(first, |line| line.span.1);
+            next = last + 1;
+            let raw = &text[ranges[first].start..ranges[last].end];
+            let words = line.as_ref().map_or_else(Vec::new, Line::words);
             let head = super::directive(&words);
             if let Some(wanted) = section {
                 match (head.as_str(), words.as_slice()) {
@@ -138,7 +150,9 @@ impl Whole<'_> {
                 ".ends" => self.inside = self.inside.saturating_sub(1),
                 _ => {}
             }
-            self.push_line(raw, section.is_some() && hspice)?;
+            for range in &ranges[first..next] {
+                self.push_line(&text[range.clone()], leaving_section)?;
+            }
         }
         if found {
             Ok(())
@@ -163,9 +177,12 @@ impl Whole<'_> {
 
     /// A directive lost during expansion can itself carry an encryption marker.
     fn preserve_marker(&mut self, raw: &str) -> Result<(), Error> {
-        if super::encryption_marker(raw) {
+        for line in raw
+            .split(['\r', '\n'])
+            .filter(|s| super::encryption_marker(s))
+        {
             self.out.push_str("* ");
-            self.push_line(raw, false)?;
+            self.push_line(line, false)?;
         }
         Ok(())
     }
@@ -195,7 +212,17 @@ impl Whole<'_> {
         crate::check_model_text(&text)
             .map_err(|e| Error::Parse(format!("{name}: {}", e.reason())))?;
         self.above.push(key.clone());
-        self.add(&text, name, section)?;
+        let ranges = line_ranges(&text);
+        let hspice = is_hspice(&text, &ranges);
+        let directives = joined_lines(&text, &ranges, hspice, ".");
+        self.add(
+            &text,
+            &ranges,
+            directives,
+            name,
+            section,
+            section.is_some() && hspice,
+        )?;
         self.above.pop();
         if self.inside == 0 {
             self.there.insert(key);

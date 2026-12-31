@@ -35,10 +35,14 @@ R1 A D 1
 .ends
 ";
 
+#[track_caller]
+fn extract(source: &str, model: &str) -> String {
+    Library::parse(source).unwrap().extract(model).unwrap()
+}
+
 #[test]
 fn a_digital_model_takes_its_timing_and_interface_along() {
-    let library = Library::parse(GATE).unwrap();
-    let text = library.extract("74LS00").unwrap();
+    let text = extract(GATE, "74LS00");
     for part in [".model D_LS00", ".model IO_LS", ".subckt AtoD_LS"] {
         assert!(text.contains(part), "{part}: {text}");
     }
@@ -69,7 +73,7 @@ fn a_built_in_model_of_a_digital_device_is_not_missing() {
     // A node with the name of a subcircuit is none.
     let node =
         ".subckt G A OUT\nU1 inv DPWR DGND A OUT D1 IO1\n.ends\n.subckt OUT A\nR1 A 0 1\n.ends\n";
-    let text = Library::parse(node).unwrap().extract("G").unwrap();
+    let text = extract(node, "G");
     assert!(!text.contains(".subckt OUT"), "{text}");
 }
 
@@ -82,7 +86,7 @@ fn devices_with_coupled_or_transmission_line_models_take_them_along() {
         "N1 A LO HI MX DGTLNET=D IO_STD",
     ] {
         let text = format!(".subckt S A B\n{line}\n.ends\n.model MX any (R=1)\n");
-        let text = Library::parse(&text).unwrap().extract("S").unwrap();
+        let text = extract(&text, "S");
         assert!(text.contains(".model MX"), "{line}: {text}");
     }
 }
@@ -98,8 +102,7 @@ fn options_go_along_in_every_spelling() {
         let text = format!(
             "{line}\n.params VT=1\n.subckt M D G S\nM1 D G S S MX W=1 L=1\n.ends\n.model MX NMOS\n"
         );
-        let library = Library::parse(&text).unwrap();
-        let taken = library.extract("M").unwrap();
+        let taken = extract(&text, "M");
         assert!(taken.contains(line), "{taken}");
         assert!(taken.contains(".params VT=1"), "{taken}");
     }

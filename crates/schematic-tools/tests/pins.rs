@@ -54,6 +54,23 @@ fn a_signal_and_its_complement_are_two_pins() {
 }
 
 #[test]
+fn simulation_and_layout_agree_on_numbers_copied_with_spaces() {
+    let layout = json!([{"left": ["1"], "right": ["2", "3"]}]);
+    let mut part = flip_flop(&layout, &json!({"Q1": " 2 ", "Q2": "~{Q}"}));
+    let expected = build(&part).unwrap();
+    for pin in &mut part.pins {
+        let number = &mut pin.numbers[0];
+        *number = format!(" {number}\t");
+    }
+    let drawn = build(&part).unwrap();
+    assert_eq!(drawn.symbol, expected.symbol);
+    assert_eq!(drawn.warnings, expected.warnings);
+    let (model, warnings) = part.simulation.as_ref().unwrap().resolve(&part).unwrap();
+    assert_eq!(Some(model), drawn.symbol.simulation);
+    assert_eq!(warnings, []);
+}
+
+#[test]
 fn a_name_without_its_bar_still_finds_the_only_pin() {
     let s = spec(json!({
         "name": "REG",

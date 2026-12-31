@@ -178,7 +178,8 @@ description from `SchSymbol::description` of `ecad-model`; an empty one or `~` d
   a model.
 - Every node goes to a pin: by name when they agree, else by `pins`. An empty pin leaves the node
   open. A node without either is an error. A node may only be mapped once, even across spellings
-  that differ in ASCII case.
+  that differ in ASCII case. Both `Simulation::resolve` and `symbol::build` trim the pin numbers
+  returned in the model.
 - The result holds the chosen model and what it uses, no more.
 - A MOSFET `.model` (`NMOS`, `PMOS`) has a fourth node, the bulk `B`. Most packages tie it to the source:
   give `B` the pin of `S`. A pin map cannot have a pin twice, so the text then gets a subcircuit with the
@@ -186,8 +187,9 @@ description from `SchSymbol::description` of `ecad-model`; an empty one or `~` d
   alone. An open bulk gives a warning.
 - Encrypted models are refused, and so is a model that several HSPICE `.lib` sections define.
 - What is the number of one pin and the name of another means the number, with a warning.
-- A `µ` in a value gives a warning, since not every simulator reads it as micro. So does U+FFFD, the
-  mark that a wrong decoding leaves in its place.
+- A `µ` or `μ` after a number gives a warning, even with a space between them, since some
+  simulators ignore it. So does U+FFFD, the mark that a wrong decoding leaves in its place.
+  The model report and the symbol ignore these characters in comments.
 - `Simulation::take_in` puts the chosen model with what it uses into `text`, from the bytes of a file
   in any encoding and the files it includes, which the caller opens. A text that is there stays, and a
   plain element takes none. An error about a missing model names the included files that were not given.
@@ -226,10 +228,12 @@ their includes are checked for binary headers before selecting a library section
   that several sections define gets the new name in each.
 - `Library::read_with` puts each file that `.include` or `.lib "file" section` names in place of the line,
   below the folder of the file that names it. A section argument also identifies an unquoted file
-  with no extension. HSPICE section headers allow trailing comments. When a section is included or
-  extracted, a comment such as `$ports` becomes `$ ports` so it remains a comment outside the
-  section. Encryption markers on replaced include lines or the selected section's delimiters
-  stay in the expanded text as comments. Markers in skipped sections do not come along.
+  with no extension. Include paths, section arguments and section delimiters can continue on
+  `+` lines across comments and blank lines. HSPICE section headers allow trailing comments.
+  When a section is included or extracted, a comment such as `$ports` becomes `$ ports` so it
+  remains a comment outside the section. Encryption markers on replaced include lines or the
+  selected section's delimiters stay in the expanded text as comments, including those on
+  continuation lines. Markers in skipped sections do not come along.
   `Library::with_includes` expands includes on a library already read.
   The caller opens the files. A file comes in once. What is
   not given stays an include, with an error in `check`. Refused: files that include each other in a circle,
@@ -238,8 +242,8 @@ their includes are checked for binary headers before selecting a library section
   along.
 - `check` warns about `µ` in a value, and about U+FFFD after a number.
 - `report` lists the models that are not inside a subcircuit, with the dialect and the remarks. With
-  a name it has that model, its text and its remarks only. Of an encrypted file it gives an error
-  with the line of the marker.
+  a name it has that model, its text and its remarks only. Both `report` and `extract` give the
+  line of an encryption marker before looking up a model, even when its name is unknown.
 
 ## IBIS files
 
