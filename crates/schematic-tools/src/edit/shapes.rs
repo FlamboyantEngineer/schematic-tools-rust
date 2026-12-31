@@ -22,10 +22,10 @@ pub struct ShapeDescription {
     pub bounds: Option<[[f64; 2]; 2]>,
     /// Line width in millimetres; 0 for none and for the thinnest one.
     pub width: f64,
-    /// The colour of the line as `#rrggbb`, when it has one of its own.
+    /// The colour of the line as `#rrggbb` or `#rrggbbaa`, when it has one of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stroke: Option<String>,
-    /// `none`, `outline`, `background` or a colour as `#rrggbb`.
+    /// `none`, `outline`, `background` or a colour as `#rrggbb` or `#rrggbbaa`.
     pub fill: String,
 }
 
@@ -49,12 +49,12 @@ pub fn describe_shapes(s: &SchSymbol) -> Vec<ShapeDescription> {
             bounds: shape.is_none().then_some(bounds),
             shape,
             width: to_mm(g.stroke.width.max(0)),
-            stroke: g.stroke.color.map(|c| c.hex()),
+            stroke: g.stroke.color.map(|c| c.hex_alpha()),
             fill: match g.fill {
                 Fill::None => "none".to_owned(),
                 Fill::Outline => "outline".to_owned(),
                 Fill::Background => "background".to_owned(),
-                Fill::Color(c) => c.hex(),
+                Fill::Color(c) => c.hex_alpha(),
             },
         }
     };

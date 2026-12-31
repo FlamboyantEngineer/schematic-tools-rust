@@ -445,6 +445,9 @@ pub fn build_with(spec: &SymbolSpec, style: &Style) -> Result<Symbol, Error> {
     }
     let mut numbers = BTreeSet::new();
     for p in &spec.pins {
+        if p.unit == Some(0) {
+            return invalid("unit 0 does not exist".into());
+        }
         if p.numbers.is_empty() || p.numbers.iter().any(String::is_empty) {
             return invalid(format!("pin {:?} has no number", p.name));
         }
@@ -712,26 +715,21 @@ fn by_function(spec: &SymbolSpec) -> Result<Vec<Sides<'_>>, Error> {
         return Ok(vec![Sides::default()]);
     }
     let count = spec.pins.iter().filter_map(|p| p.unit).max().unwrap_or(1);
-    if count == 0 || count as usize > spec.pins.len() {
+    if count as usize > spec.pins.len() {
         return Err(Error::Invalid(format!("unit {count} does not exist")));
     }
     // Groups in the order the pins name them; unconnected pins last.
-    let mut groups: Vec<&str> = Vec::new();
+    let mut groups = HashMap::new();
+    let mut pins = Vec::with_capacity(spec.pins.len());
     for p in &spec.pins {
-        if !groups.contains(&p.group.as_str()) {
-            groups.push(&p.group);
-        }
+        let next = groups.len();
+        let group = *groups.entry(p.group.as_str()).or_insert(next);
+        pins.push(((p.kind == PinKind::NoConnect, group), p));
     }
-    let mut pins: Vec<&PinSpec> = spec.pins.iter().collect();
-    pins.sort_by_key(|p| {
-        (
-            p.kind == PinKind::NoConnect,
-            groups.iter().position(|g| *g == p.group),
-        )
-    });
+    pins.sort_by_key(|&(key, _)| key);
     let mut units: Vec<Sides> = (0..count).map(|_| Sides::default()).collect();
-    for p in pins {
-        let unit = p.unit.unwrap_or(1).max(1) as usize - 1;
+    for (_, p) in pins {
+        let unit = p.unit.unwrap_or(1) as usize - 1;
         push_grouped(units[unit].edge(usual_edge(p)), p);
     }
     if let Some(i) = units
@@ -848,7 +846,7 @@ fn placed<'a>(
     }
     let mut first = true;
     for (p, _) in spec.pins.iter().zip(&used).filter(|(_, used)| !**used) {
-        let unit = (p.unit.unwrap_or(1).max(1) as usize).min(units.len()) - 1;
+        let unit = (p.unit.unwrap_or(1) as usize).min(units.len()) - 1;
         let side = units[unit].edge(usual_edge(p));
         if first && side.last().is_some_and(Option::is_some) {
             side.push(None);

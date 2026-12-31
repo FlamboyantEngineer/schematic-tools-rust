@@ -192,6 +192,16 @@ fn placement_requires_one_wire_end_per_group_and_no_automatic_layout() {
 }
 
 #[test]
+fn unit_zero_cannot_place_two_wire_ends_in_unit_one() {
+    let mut bad = capacitor();
+    bad["pins"][0]["unit"] = json!(1);
+    bad["pins"][1]["unit"] = json!(0);
+    bad["drawing"]["pins"][0]["at"] = json!([0, 2.54]);
+    let error = draw(bad).unwrap_err().to_string();
+    assert!(error.contains("unit 0"), "{error}");
+}
+
+#[test]
 fn impossible_shapes_fail_before_drawing() {
     for shape in [
         json!({"kind":"line","start":[0,0],"end":[0,0]}),
@@ -356,20 +366,47 @@ fn an_edit_draws_and_erases_shapes() {
 }
 
 #[test]
+fn a_replacement_drawing_can_take_the_place_of_the_last_pins() {
+    let before = draw(capacitor()).unwrap().symbol;
+    let edit = json!({
+        "remove_pins": ["1", "2"],
+        "remove_shapes": [0, 1],
+        "add_shapes": [{"kind":"circle","center":[0,0],"radius":2}]
+    });
+    let (after, _) = apply(&before, &serde_json::from_value(edit).unwrap()).unwrap();
+    assert_eq!(after.pins, []);
+    assert_eq!(after.graphics.len(), 1);
+    assert_eq!(
+        after.graphics[0].shape,
+        Shape::Circle {
+            center: Point::ZERO,
+            radius: mm(2.0)
+        }
+    );
+}
+
+#[test]
 fn colours_of_lines_and_areas_survive_a_description() {
     let mut before = build(&spec(capacitor())).unwrap().symbol;
     let closed = json!([
         {"kind":"rect","start":[-2,-1],"end":[2,1],"fill":"#ff0000","stroke":"#00ff7f"},
         {"kind":"line","start":[0,0],"end":[1,0],"stroke":"#112233"},
         {"kind":"circle","center":[0,0],"radius":1,"fill":"background"},
+        {"kind":"circle","center":[1,0],"radius":1,"fill":"#ff800080","stroke":"#0000ff40"},
     ]);
     let add = json!({ "add_shapes": closed });
     (before, _) = apply(&before, &serde_json::from_value(add).unwrap()).unwrap();
     let rect = &before.graphics[2];
     assert_eq!(rect.fill, Fill::Color("#ff0000".parse().unwrap()));
     assert_eq!(rect.stroke.color, Some("#00ff7f".parse().unwrap()));
-    for at in 0..before.graphics.len() {
-        let mut shape = serde_json::to_value(&describe_shapes(&before)[at]).unwrap();
+    let shapes = describe_shapes(&before);
+    assert_eq!(shapes[2].fill, "#ff0000");
+    assert_eq!(shapes[2].stroke.as_deref(), Some("#00ff7f"));
+    assert_eq!(shapes[5].fill, "#ff800080");
+    assert_eq!(shapes[5].stroke.as_deref(), Some("#0000ff40"));
+    assert_eq!(shapes.len(), before.graphics.len());
+    for (at, shape) in shapes.iter().enumerate() {
+        let mut shape = serde_json::to_value(shape).unwrap();
         shape.as_object_mut().unwrap().remove("index");
         let edit = json!({"remove_shapes":[at],"add_shapes":[shape]});
         let mut expected = before.graphics.clone();

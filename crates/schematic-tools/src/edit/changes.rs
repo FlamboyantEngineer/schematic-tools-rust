@@ -1,6 +1,6 @@
 //! What is different between two versions of a symbol.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 
 use ecad_model::geometry::{Shape, to_mm};
@@ -207,39 +207,54 @@ pub fn changes(before: &SchSymbol, after: &SchSymbol) -> Vec<Change> {
     out
 }
 
+/// Match each occurrence once. Pins can repeat across units and a drawing can occur twice.
+/// Unchanged items normally arrive in order, so removing the front should be cheap.
+fn cancel_equal<T: PartialEq>(old: &mut Vec<T>, new: &mut VecDeque<T>) {
+    old.retain(|item| {
+        let Some(i) = new.iter().position(|other| other == item) else {
+            return true;
+        };
+        new.remove(i);
+        false
+    });
+}
+
 fn pin_changes(before: &SchSymbol, after: &SchSymbol) -> Vec<Change> {
+    fn list(s: &SchSymbol) -> impl Iterator<Item = (u32, &Pin)> {
+        pins_of(s).flat_map(|(unit, pins)| pins.iter().map(move |p| (unit, p)))
+    }
     let mut out = Vec::new();
-    let list =
-        |s: &SchSymbol| -> Vec<Pin> { pins_of(s).flat_map(|(_, pins)| pins.clone()).collect() };
-    let (mut old, mut new) = (list(before), list(after));
-    let same: Vec<Pin> = old.iter().filter(|p| new.contains(p)).cloned().collect();
-    old.retain(|p| !same.contains(p));
-    new.retain(|p| !same.contains(p));
-    for b in old {
-        let by_number = new.iter().position(|a| a.number == b.number);
-        let place = by_number.or_else(|| new.iter().position(|a| a.position == b.position));
-        out.push(match place.map(|i| new.remove(i)) {
-            Some(a) => Change::Pin {
-                what: differences(&b, a),
-                number: b.number,
-                name: b.name,
+    let mut old = list(before).collect();
+    let mut new = list(after).collect();
+    cancel_equal(&mut old, &mut new);
+    for (unit, b) in old {
+        let by_number = new
+            .iter()
+            .position(|&(u, a)| u == unit && a.number == b.number);
+        let place = by_number.or_else(|| {
+            new.iter()
+                .position(|&(u, a)| u == unit && a.position == b.position)
+        });
+        let (number, name) = (b.number.clone(), b.name.clone());
+        out.push(match place.and_then(|i| new.remove(i)) {
+            Some((_, a)) => Change::Pin {
+                what: differences(b, a),
+                number,
+                name,
             },
-            None => Change::PinRemoved {
-                number: b.number,
-                name: b.name,
-            },
+            None => Change::PinRemoved { number, name },
         });
     }
-    out.extend(new.into_iter().map(|p| Change::PinAdded {
-        number: p.number,
-        name: p.name,
+    out.extend(new.into_iter().map(|(_, p)| Change::PinAdded {
+        number: p.number.clone(),
+        name: p.name.clone(),
     }));
     out
 }
 
-fn differences(b: &Pin, a: Pin) -> Vec<PinChange> {
+fn differences(b: &Pin, a: &Pin) -> Vec<PinChange> {
     let mut what = Vec::new();
-    if a.position != b.position || side(&a) != side(b) {
+    if a.position != b.position || side(a) != side(b) {
         what.push(PinChange::Moved);
     }
     if a.electrical != b.electrical {
@@ -250,7 +265,7 @@ fn differences(b: &Pin, a: Pin) -> Vec<PinChange> {
         what.push(PinChange::Mark { inverted, clock });
     }
     if a.pad_numbers != b.pad_numbers {
-        what.push(PinChange::Pads(a.pad_numbers));
+        what.push(PinChange::Pads(a.pad_numbers.clone()));
     }
     if a.hidden != b.hidden {
         what.push(PinChange::Hidden(a.hidden));
@@ -259,10 +274,10 @@ fn differences(b: &Pin, a: Pin) -> Vec<PinChange> {
         what.push(PinChange::Length(to_mm(a.length)));
     }
     if a.name != b.name {
-        what.insert(0, PinChange::Name(a.name));
+        what.insert(0, PinChange::Name(a.name.clone()));
     }
     if a.number != b.number {
-        what.insert(0, PinChange::Number(a.number));
+        what.insert(0, PinChange::Number(a.number.clone()));
     }
     if what.is_empty() {
         what.push(PinChange::Look);
@@ -272,29 +287,23 @@ fn differences(b: &Pin, a: Pin) -> Vec<PinChange> {
 
 /// What changed in the drawings of all units: the size of rectangles alone, or which came and went.
 fn drawing_changes(before: &SchSymbol, after: &SchSymbol) -> Option<Change> {
-    let all = |s: &SchSymbol| -> Vec<(u32, SchGraphic)> {
-        (shapes::drawings(s).map(|(unit, g)| (unit, g.clone()))).collect()
-    };
-    let (mut gone, mut new) = (all(before), all(after));
-    gone.retain(|g| match new.iter().position(|n| n == g) {
-        Some(at) => {
-            new.remove(at);
-            false
-        }
-        None => true,
-    });
+    let mut gone = shapes::drawings(before).collect();
+    let mut new = shapes::drawings(after).collect();
+    cancel_equal(&mut gone, &mut new);
     if gone.is_empty() && new.is_empty() {
         // One that lies over another can still hide something else.
-        return (all(before) != all(after)).then_some(Change::DrawingOrder);
+        return shapes::drawings(before)
+            .ne(shapes::drawings(after))
+            .then_some(Change::DrawingOrder);
     }
-    let resized = |(b, a): (&(u32, SchGraphic), &(u32, SchGraphic))| {
-        let mut same = a.clone();
-        let rects = matches!(
-            (&b.1.shape, &a.1.shape),
-            (Shape::Rect { corner_radius: r, .. }, Shape::Rect { corner_radius: s, .. }) if r == s
-        );
-        same.1.shape.clone_from(&b.1.shape);
-        rects && same == *b
+    let resized = |(b, a): (&(u32, &SchGraphic), &(u32, &SchGraphic))| {
+        b.0 == a.0
+            && b.1.stroke == a.1.stroke
+            && b.1.fill == a.1.fill
+            && matches!(
+                (&b.1.shape, &a.1.shape),
+                (Shape::Rect { corner_radius: r, .. }, Shape::Rect { corner_radius: s, .. }) if r == s
+            )
     };
     if gone.len() == new.len() && gone.iter().zip(&new).all(resized) {
         return Some(Change::BodyResized);
