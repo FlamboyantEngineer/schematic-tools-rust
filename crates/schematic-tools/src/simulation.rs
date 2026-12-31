@@ -90,9 +90,9 @@ impl Simulation {
     ) -> Result<(), Error> {
         if self.text.trim().is_empty() && !self.model.is_empty() {
             let library = Library::read_with(file, open)?;
-            let text = library.extract(&self.model)?;
-            if let Some(unread) = unread(&library) {
-                let remarks = Library::parse(&text)?.check();
+            self.text = if let Some(unread) = unread(&library) {
+                let part = library.extracted(&self.model)?;
+                let remarks = part.check();
                 if let Some(missing) = remarks
                     .iter()
                     .find(|r| r.code == codes::SPICE_MISSING && r.severity == Severity::Error)
@@ -100,11 +100,13 @@ impl Simulation {
                     let why = format!("simulation: {}; {unread}", missing.message);
                     return Err(Error::Invalid(why));
                 }
+                part.into_text()
             } else {
                 // The chosen model may start beyond the original header check.
+                let text = library.extract(&self.model)?;
                 crate::check_model_text(&text)?;
-            }
-            self.text = text;
+                text
+            };
         }
         Ok(())
     }
@@ -163,7 +165,7 @@ impl Simulation {
         }
         tie_bulk(&mut out, &mut warnings)?;
         let connected = connected_pins(&out.nodes)?;
-        let used = |p: &PinSpec| p.numbers.iter().any(|n| connected.contains_key(n.as_str()));
+        let used = |p: &PinSpec| p.numbers.iter().any(|n| connected.contains_key(n.trim()));
         let open: Vec<&PinSpec> = spec.pins.iter().filter(|p| !used(p)).collect();
         if !open.is_empty() {
             let names = open
@@ -236,7 +238,7 @@ impl Simulation {
             )));
         }
         // Only what the model needs goes along; mistakes elsewhere in the file do not matter.
-        let mut library = Library::parse(&whole.extract(&self.model)?)?;
+        let mut library = whole.extracted(&self.model)?;
         // Not every simulator takes a `.model`'s parameters from the part, so they go into it.
         let is_model = |l: &Library| {
             l.model(&self.model)
@@ -258,16 +260,6 @@ impl Simulation {
                 r.message = format!("simulation: {}", r.message);
                 warnings.push(r);
             }
-        }
-        let micro = |l: &str| !l.trim_start().starts_with('*') && l.contains(['µ', 'μ']);
-        if let Some(line) = library.text().lines().find(|l| micro(l))
-            && !warnings.iter().any(|w| w.code == codes::SPICE_MICRO)
-        {
-            let message = format!(
-                "simulation: not every simulator reads µ as micro; write u in: {}",
-                line.trim()
-            );
-            warnings.push(Diagnostic::warning(codes::SPICE_MICRO, message));
         }
         if !errors.is_empty() {
             errors.extend(unread(&whole));
@@ -316,7 +308,7 @@ impl Simulation {
                 .collect(),
             params,
             file: file_name(&model.name, extension),
-            text: library.text().to_owned(),
+            text: library.into_text(),
         })
     }
 }
@@ -396,11 +388,11 @@ pub(crate) fn connected_pins(nodes: &[SimNode]) -> Result<BTreeMap<&str, &str>, 
 /// The number of the pin given by number or name. On a grid array, one pin's name can be
 /// another's number: that is said in `warnings`.
 fn find_pin(spec: &SymbolSpec, pin: &str, warnings: &mut Vec<Diagnostic>) -> Result<String, Error> {
-    let numbered = spec.pins.iter().find_map(|p| {
-        let number = p.numbers.iter().find(|n| n.trim() == pin)?;
-        Some((p, number.clone()))
-    });
-    if let Some((taken, number)) = numbered {
+    let numbered = spec
+        .pins
+        .iter()
+        .find(|p| p.numbers.iter().any(|n| n.trim() == pin));
+    if let Some(taken) = numbered {
         if let Some(other) = called(spec, pin)
             .into_iter()
             .find(|p| !std::ptr::eq(*p, taken))
@@ -413,7 +405,7 @@ fn find_pin(spec: &SymbolSpec, pin: &str, warnings: &mut Vec<Diagnostic>) -> Res
             );
             warnings.push(about_pins(codes::AMBIGUOUS_NAME, message, [pin, other]));
         }
-        return Ok(number);
+        return Ok(pin.to_owned());
     }
     same_name(spec, pin).ok_or_else(|| {
         Error::Invalid(format!(
@@ -446,7 +438,7 @@ fn called<'a>(spec: &'a SymbolSpec, name: &str) -> Vec<&'a PinSpec> {
 /// The first number of the only pin called `name`.
 fn same_name(spec: &SymbolSpec, name: &str) -> Option<String> {
     match called(spec, name).as_slice() {
-        [pin] => pin.numbers.first().cloned(),
+        [pin] => pin.numbers.first().map(|n| n.trim().to_owned()),
         _ => None,
     }
 }
