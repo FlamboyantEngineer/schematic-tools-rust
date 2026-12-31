@@ -2,7 +2,7 @@
 
 use ecad_model::board::{Board, Pad, PadKind};
 use ecad_model::geometry::{Coord, Shape, mm};
-use ecad_model::schematic::{Pin, PinElectrical, SchSymbol};
+use ecad_model::schematic::{CustomProperties, Pin, PinElectrical, SchSymbol};
 use schematic_tools::edit::{self, SymbolEdit};
 use schematic_tools::pads::{PadMap, pad_map, pad_map_for_numbers};
 use schematic_tools::symbol::{PinKind, PinSpec, Style, SymbolSpec, build, build_with, check};
@@ -140,6 +140,37 @@ fn board(pads: &[(&str, PadKind)]) -> Board {
 }
 
 #[test]
+fn automatic_groups_keep_the_order_of_first_use_with_unconnected_pins_last() {
+    let mut spec = gate();
+    spec.pins = [
+        ("Z", true),
+        ("A", false),
+        ("Z", false),
+        ("A", true),
+        ("Z", false),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (group, nc))| PinSpec {
+        numbers: vec![i.to_string()],
+        group: group.to_owned(),
+        kind: if nc {
+            PinKind::NoConnect
+        } else {
+            PinKind::Input
+        },
+        ..PinSpec::default()
+    })
+    .collect();
+    let symbol = build(&spec).unwrap().symbol;
+    let order: Vec<_> = symbol.pins.iter().map(|p| p.number.as_str()).collect();
+    assert_eq!(order, ["2", "4", "1", "0", "3"]);
+    let gap = |a, b| pin(&symbol, a).position.y - pin(&symbol, b).position.y;
+    assert_eq!(gap("2", "4"), mm(2.54));
+    assert_eq!(gap("4", "1"), mm(5.08));
+}
+
+#[test]
 fn a_pin_keeps_its_pads_and_what_is_hidden() {
     let s = build(&gate()).unwrap().symbol;
     assert_eq!(pin(&s, "1").pad_numbers, ["1", "3"]);
@@ -232,6 +263,10 @@ fn a_new_pin_inherits_its_neighbours_style_only() {
     let input = before.pins.iter_mut().find(|p| p.number == "1").unwrap();
     input.description = "Enable on rising edge".into();
     input.name_size = mm(1.5);
+    input.custom = Some(Box::new(CustomProperties {
+        library: [("Function".to_owned(), "Enable".to_owned())].into(),
+        ..CustomProperties::default()
+    }));
     let edit: SymbolEdit = serde_json::from_value(json!({
         "add_pins": [{"number": "8", "name": "RESET", "kind": "input"}]
     }))
@@ -239,6 +274,8 @@ fn a_new_pin_inherits_its_neighbours_style_only() {
     let (after, _) = edit::apply(&before, &edit).unwrap();
     assert_eq!(pin(&after, "8").name_size, mm(1.5));
     assert_eq!(pin(&after, "8").description, "");
+    assert_eq!(pin(&after, "8").custom, None);
+    assert_eq!(pin(&after, "1").custom, pin(&before, "1").custom);
     assert_eq!(pin(&after, "1").description, "Enable on rising edge");
 }
 

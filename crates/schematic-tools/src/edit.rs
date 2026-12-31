@@ -10,6 +10,7 @@ mod shapes;
 pub use changes::{Change, PinChange, changes};
 pub use shapes::{ShapeDescription, describe_shapes};
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use ecad_model::Diagnostic;
@@ -576,45 +577,50 @@ fn renumber_sim_pins(
     warnings: &mut Vec<Diagnostic>,
 ) {
     let is_map = |key: &str| key.eq_ignore_ascii_case("Sim.Pins");
-    if edit.fields.keys().any(|key| is_map(key)) {
+    if (renumbered.is_empty() && edit.remove_pins.is_empty())
+        || edit.fields.keys().any(|key| is_map(key))
+    {
         return;
     }
-    let mut left: BTreeSet<String> = BTreeSet::new();
-    let mut rewritten = |text: &str| -> String {
-        let mut out: Vec<String> = Vec::new();
-        for pair in sim_pairs(text) {
-            let end = match pair.strip_prefix('"') {
-                Some(rest) => rest.find('"').map(|i| i + 2),
-                None => pair.find('='),
-            };
-            let end = end.unwrap_or(pair.len());
-            let (pin, node) = pair.split_at(end);
-            let number = pin.trim_matches('"');
-            if edit.remove_pins.iter().any(|n| n == number) {
-                left.insert(number.to_owned());
+    let mut left = BTreeSet::new();
+    let mut rewrite = |text: &mut String| {
+        let mut out = Vec::new();
+        let mut changed = false;
+        let pairs = text.split(sim_separator(char::is_whitespace));
+        for pair in pairs.filter(|p| !p.is_empty()) {
+            let Some(end) = pair.find(sim_separator(|c| c == '=')) else {
+                out.push(Cow::Borrowed(pair));
                 continue;
+            };
+            let (pin, node) = pair.split_at(end);
+            let quoted = pin.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+            let number = quoted.map_or(Cow::Borrowed(pin), |s| Cow::Owned(s.replace("\\\"", "\"")));
+            if edit.remove_pins.iter().any(|n| n == number.as_ref()) {
+                left.insert(number.into_owned());
+                changed = true;
+            } else if let Some(&new) = renumbered.get(number.as_ref())
+                && new != number.as_ref()
+            {
+                let word = if new.contains(['"', '=']) {
+                    format!("\"{}\"{node}", new.replace('"', "\\\""))
+                } else {
+                    format!("{new}{node}")
+                };
+                out.push(Cow::Owned(word));
+                changed = true;
+            } else {
+                out.push(Cow::Borrowed(pair));
             }
-            out.push(match renumbered.get(number) {
-                Some(new) if new.contains([' ', '=']) => format!("\"{new}\"{node}"),
-                Some(new) => format!("{new}{node}"),
-                None => pair.to_owned(),
-            });
         }
-        out.join(" ")
+        if changed {
+            *text = out.join(" ");
+        }
     };
-    let touched = |text: &str| -> bool {
-        let named = renumbered.keys().copied();
-        let named = named.chain(edit.remove_pins.iter().map(String::as_str));
-        named.into_iter().any(|n| text.contains(n))
-    };
-    let properties = s.properties.iter_mut().filter(|(key, _)| is_map(key));
-    for (_, value) in properties.filter(|(_, value)| touched(value)) {
-        *value = rewritten(value);
+    for (_, value) in s.properties.iter_mut().filter(|(key, _)| is_map(key)) {
+        rewrite(value);
     }
-    for f in s.fields.iter_mut().filter(|f| is_map(&f.name)) {
-        if touched(&f.text.text) {
-            f.text.text = rewritten(&f.text.text);
-        }
+    for field in s.fields.iter_mut().filter(|f| is_map(&f.name)) {
+        rewrite(&mut field.text.text);
     }
     if !left.is_empty() {
         let pins: Vec<String> = left.into_iter().collect();
@@ -626,15 +632,15 @@ fn renumber_sim_pins(
     }
 }
 
-/// The words of a `Sim.Pins` field, split at blanks outside of quotes.
-fn sim_pairs(text: &str) -> Vec<&str> {
+/// Spaces and equals signs in a quoted pin or node are part of its name. Inside quotes,
+/// a backslash before a quote makes it literal.
+fn sim_separator(test: impl Fn(char) -> bool) -> impl FnMut(char) -> bool {
     let (mut quoted, mut escaped) = (false, false);
-    let words = text.split(|c: char| {
+    move |c| {
         quoted ^= c == '"' && !escaped;
-        escaped = c == '\\' && !escaped;
-        c.is_whitespace() && !quoted
-    });
-    words.filter(|w| !w.is_empty()).collect()
+        escaped = quoted && c == '\\';
+        !quoted && test(c)
+    }
 }
 
 /// The name of the symbol's own field for a role: Altium calls the reference `Designator` and the
@@ -941,9 +947,9 @@ fn change_pins(
                 ));
             }
         };
-        // It looks like its neighbours.
+        // Only the drawing style is shared. A neighbour's custom properties belong to that pin.
         let near = pins.iter().find(|p| side(p) == to && !p.hidden);
-        let like = near.or_else(|| pins.iter().find(|p| !p.hidden)).cloned();
+        let like = near.or_else(|| pins.iter().find(|p| !p.hidden));
         let mut pin = Pin {
             name: if new.name.trim().is_empty() {
                 number.clone()
@@ -951,24 +957,20 @@ fn change_pins(
                 new.name.clone()
             },
             number,
-            description: String::new(),
             position,
             direction: direction(to),
             length: place.map_or(GRID, |(_, l)| l),
             electrical: electrical(new.kind),
-            decoration: PinDecoration::Line,
             hidden: new.hidden,
             hidden_net: (new.hidden_net.as_deref()).and_then(net_name),
-            pad_numbers: Vec::new(),
-            stack: None,
-            ..like.unwrap_or(Pin {
-                show_name: true,
-                show_number: true,
-                name_offset: NAME_OFFSET,
-                name_size: TEXT,
-                number_size: TEXT,
-                ..Pin::default()
-            })
+            show_name: like.is_none_or(|p| p.show_name),
+            show_number: like.is_none_or(|p| p.show_number),
+            name_offset: like.map_or(NAME_OFFSET, |p| p.name_offset),
+            name_size: like.map_or(TEXT, |p| p.name_size),
+            number_size: like.map_or(TEXT, |p| p.number_size),
+            color: like.and_then(|p| p.color),
+            decoration_width: like.and_then(|p| p.decoration_width),
+            ..Pin::default()
         };
         avoid_global_net(&mut pin, &new.number, power, warnings);
         pin.pad_numbers = pad_numbers(&pin.number, &new.pads);
@@ -979,6 +981,7 @@ fn change_pins(
     }
     check_numbers(&all, &origins)?;
     if !known.is_empty()
+        && edit.add_shapes.is_empty()
         && all
             .iter()
             .all(|(_, pins, graphics)| pins.is_empty() && graphics.is_empty())

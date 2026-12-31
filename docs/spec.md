@@ -106,9 +106,10 @@ The caller checks that the body ends of the pins meet the artwork and that label
 | `arc` | `center`, `radius`, `startAngle` and `sweep` |
 
 - `width` is the stroke width in millimetres, from 0.001 to 5, with a
-  default of 0.254. `stroke` is the colour of the line as `#rrggbb`, that of the theme by
+  default of 0.254. `stroke` is the colour of the line, that of the theme by
   default. Polygons, rectangles and circles accept `fill` of `none` (default), `outline`,
-  `background` or a colour as `#rrggbb`. Open paths cannot be filled.
+  `background` or a colour. Both accept `#rgb`, `#rrggbb` and `#rrggbbaa` with an alpha channel.
+  Open paths cannot be filled.
 - Consecutive vertices must differ. All polylines and polygons together
   may have at most 16384 vertices.
 - A radius is 0.001 to 500 mm. An arc starts at `startAngle`, from -360 to
@@ -154,7 +155,8 @@ description from `SchSymbol::description` of `ecad-model`; an empty one or `~` d
   An explicit Altium `hidden_net` stays in place. Other edits preserve an existing hidden supply.
   A KiCad power symbol keeps its power inputs even when hidden so its value still names the
   local or global net.
-- A new pin takes its drawing style from a neighbour and starts with an empty description.
+- A new pin takes its drawing style from a neighbour and starts with an empty description
+  and no custom properties.
 - `add_pins` and a new `side` use the next free place on that side, or `at` in millimetres. At a
   free place a pin is as long as its neighbours there, so it ends on the body, and as far from the last
   one as the closest two pins on that side are from each other, 2.54 mm when there are less than two.

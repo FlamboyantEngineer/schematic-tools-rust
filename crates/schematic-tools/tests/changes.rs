@@ -1,6 +1,6 @@
 //! What is different after an edit, the errors of an edit, and the simulation model that follows it.
 
-use ecad_model::schematic::SchSymbol;
+use ecad_model::schematic::{SchSymbol, UnitBody};
 use schematic_tools::edit::{Change, PinChange, SymbolEdit, apply, changes};
 use schematic_tools::simulation::Simulation;
 use schematic_tools::symbol::{SymbolSpec, build};
@@ -48,6 +48,24 @@ fn a_simulation_model_follows_the_numbers_of_its_pins() {
     assert_eq!(warnings, []);
     let (after, _) = apply(&from_library(r#""2"="the \" node" 1=K 7=X"#), &swap).unwrap();
     assert_eq!(after.properties["Sim.Pins"], r#"1="the \" node" 2=K 7=X"#);
+}
+
+#[test]
+fn quotes_and_equals_signs_survive_pin_renames_and_removals() {
+    let mut symbol = from_library(r#"2="the \" node" 1=K"#);
+    symbol.properties.insert("Sim.Device".into(), "D".into());
+    let rename = |from: &str, to: &str| edit(json!({"pins": [{"number": from, "new_number": to}]}));
+    let number = "A\"=2";
+    let (renamed, _) = apply(&symbol, &rename("2", number)).unwrap();
+    let model = kicad_tools::library::simulation(&renamed).unwrap();
+    assert_eq!(model.nodes[0].pin.as_deref(), Some(number));
+    assert_eq!(model.nodes[0].name, "the \" node");
+    assert_eq!(model.nodes[1].pin.as_deref(), Some("1"));
+    let (restored, _) = apply(&renamed, &rename(number, "2")).unwrap();
+    assert_eq!(restored, symbol);
+    let (removed, warnings) = apply(&renamed, &edit(json!({"remove_pins": [number]}))).unwrap();
+    assert_eq!(removed.properties["Sim.Pins"], "1=K");
+    assert_eq!(warnings[0].items, [number]);
 }
 
 #[test]
@@ -135,6 +153,31 @@ fn changes_are_data_with_a_line_for_people() {
     let saved = serde_json::to_value(&found).unwrap();
     assert_eq!(serde_json::from_value::<Vec<Change>>(saved).unwrap(), found);
     assert_eq!(changes(&before, &before), []);
+}
+
+#[test]
+fn shared_pins_are_compared_once_per_unit() {
+    let mut before = diode();
+    let shared = before.pins[0].clone();
+    before.unit_count = 2;
+    before.other_units.push(UnitBody {
+        unit: 2,
+        pins: vec![shared.clone()],
+        ..UnitBody::default()
+    });
+    let mut after = before.clone();
+    after.other_units[0].pins.clear();
+    assert_eq!(
+        changes(&before, &after),
+        [Change::PinRemoved {
+            number: shared.number.clone(),
+            name: shared.name.clone()
+        }]
+    );
+    after.other_units[0].pins.push(shared);
+    after.other_units[0].pins[0].hidden = true;
+    assert!(matches!(&changes(&before, &after)[..],
+        [Change::Pin {what, ..}] if *what == [PinChange::Hidden(true)]));
 }
 
 #[test]

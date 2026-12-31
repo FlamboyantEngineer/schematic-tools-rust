@@ -75,7 +75,7 @@ pub struct Graphic {
     /// Line width in millimetres, 0.254 by default.
     #[serde(default = "default_width")]
     pub width: f64,
-    /// Colour of the line as `#rrggbb`, that of the theme when absent.
+    /// Colour of the line as `#rgb`, `#rrggbb` or `#rrggbbaa`, that of the theme when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stroke: Option<String>,
     /// Only a rectangle, polygon or circle can be filled.
@@ -101,15 +101,15 @@ pub enum Paint {
     Outline,
     /// Fill with the symbol background colour.
     Background,
-    /// Fill with this colour, `#rrggbb`.
+    /// Fill with this colour, `#rgb`, `#rrggbb` or `#rrggbbaa`.
     #[serde(untagged)]
     Color(String),
 }
 
 /// A colour of a spec.
 fn color(text: &str) -> Result<Color, Error> {
-    let color = text.parse::<Color>().ok().filter(|_| text.starts_with('#'));
-    color.ok_or_else(|| invalid(format!("{text:?} is no colour such as #ff8000")))
+    text.parse()
+        .map_err(|_| invalid(format!("{text:?} is no colour such as #ff8000")))
 }
 
 impl Paint {
@@ -297,12 +297,12 @@ impl Drawing {
 
 /// JSON Schema of a list of [`super::Graphic`].
 pub(crate) fn shapes_schema() -> Value {
-    const COLOR: &str = "^#[0-9a-fA-F]{6}$";
+    const COLOR: &str = "^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$";
     let items = schemas(|closed| {
         let mut own = vec![
             (
                 "stroke",
-                json!({"type":"string","pattern":COLOR,"description":"Color of the line as #rrggbb. Leave it out for the color of the theme."}),
+                json!({"type":"string","pattern":COLOR,"description":"Color of the line as #rgb, #rrggbb or #rrggbbaa. Leave it out for the color of the theme."}),
                 false,
             ),
             (
@@ -319,7 +319,7 @@ pub(crate) fn shapes_schema() -> Value {
         if closed {
             own.push((
                 "fill",
-                json!({"anyOf":[{"enum":["none","outline","background"]},{"type":"string","pattern":COLOR}],"description":"Fill with the outline or background color, or with one as #rrggbb. Default none."}),
+                json!({"anyOf":[{"enum":["none","outline","background"]},{"type":"string","pattern":COLOR}],"description":"Fill with the outline or background color, or with one as #rgb, #rrggbb or #rrggbbaa. Default none."}),
                 false,
             ));
         }
