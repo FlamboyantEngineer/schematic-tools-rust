@@ -19,6 +19,7 @@ name = "ngspice-host"
 path = "src/main.rs"
 
 [dev-dependencies]
+tempfile = "3"
 spice-run = { path = "../spice-run" }
 
 [lints.rust]

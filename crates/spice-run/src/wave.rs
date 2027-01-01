@@ -93,6 +93,7 @@ impl<'p> Wave<'p> {
             text: expression,
             rest: expression,
             depth: 0,
+            used: Vec::new(),
         };
         let value = parser.sum()?;
         if !parser.rest.trim().is_empty() {
@@ -111,6 +112,22 @@ impl<'p> Wave<'p> {
             imaginary,
             unit: value.unit,
         })
+    }
+
+    /// The names of the signals in a plot that `expression` needs, as in [`Self::of`].
+    ///
+    /// # Errors
+    /// As [`Self::of`].
+    pub fn needs(plot: &'p Plot, expression: &str) -> Result<Vec<&'p str>, Error> {
+        let mut parser = Parser {
+            plot,
+            text: expression,
+            rest: expression,
+            depth: 0,
+            used: Vec::new(),
+        };
+        parser.sum()?;
+        Ok(parser.used)
     }
 
     /// The gain in dB at each point.
@@ -142,6 +159,11 @@ impl<'p> Wave<'p> {
             angle + turns
         })
         .collect()
+    }
+
+    /// Whether the values are complex and over frequency, so that their size and phase count and not the real parts.
+    pub fn is_response(&self) -> bool {
+        !self.imaginary.is_empty() && self.x.len() > 1
     }
 
     /// The value at a place of the axis, between two points on the line between them. `None` outside of the axis.
@@ -242,6 +264,65 @@ impl<'p> Wave<'p> {
         }
     }
 
+    /// The harmonics over the last whole periods of a signal over time, at most ten of them. Without `fundamental` it is the
+    /// frequency that [`Self::measure`] finds. `None` when there is none, or the signal is shorter than a period.
+    ///
+    /// The result is as exact as the steps are small: give `.tran` a longest step of a few hundredths of the shortest period.
+    pub fn harmonics(&self, fundamental: Option<f64>, count: usize) -> Option<Harmonics> {
+        let fundamental = fundamental.or_else(|| self.measure(true)?.frequency)?;
+        let (first, last) = (*self.x.first()?, *self.x.last()?);
+        // The end of a run can lie a rounding error before a whole period.
+        let periods = ((last - first) * fundamental + 1e-6).floor().min(10.0);
+        if !(fundamental > 0.0 && periods >= 1.0) {
+            return None;
+        }
+        let length = periods / fundamental;
+        let start = (last - length).max(first);
+        let begin = between(self.x, &self.real, start)?;
+        let inside = self.x.iter().zip(&self.real).filter(|(x, _)| **x > start);
+        let points: Vec<(f64, f64)> = std::iter::once((start, begin))
+            .chain(inside.map(|(x, y)| (*x, *y)))
+            .collect();
+        let mut out = Harmonics {
+            fundamental,
+            ..Harmonics::default()
+        };
+        for n in 0..=count.max(1) {
+            let turn = std::f64::consts::TAU * fundamental * n as f64;
+            let (mut cosine, mut sine) = (0.0, 0.0);
+            for [(a, y), (b, z)] in points.array_windows::<2>() {
+                let step = b - a;
+                if step <= 0.0 {
+                    continue;
+                }
+                if n == 0 {
+                    cosine += step * f64::midpoint(*y, *z);
+                    continue;
+                }
+                // Exact for the straight line between the points.
+                let slope = (z - y) / step;
+                let ((sin_a, cos_a), (sin_b, cos_b)) = (
+                    (turn * (a - start)).sin_cos(),
+                    (turn * (b - start)).sin_cos(),
+                );
+                cosine += (z * sin_b - y * sin_a) / turn + slope * (cos_b - cos_a) / (turn * turn);
+                sine += (y * cos_a - z * cos_b) / turn + slope * (sin_b - sin_a) / (turn * turn);
+            }
+            if n == 0 {
+                out.mean = cosine / length;
+                continue;
+            }
+            let (cosine, sine) = (2.0 * cosine / length, 2.0 * sine / length);
+            out.amplitudes.push(cosine.hypot(sine));
+            // Of a sine at the start of the run, not at the start of the periods.
+            let phase = cosine.atan2(sine).to_degrees() - 360.0 * fundamental * n as f64 * start;
+            out.phases.push((phase + 180.0).rem_euclid(360.0) - 180.0);
+        }
+        let (one, more) = out.amplitudes.split_first()?;
+        out.distortion = more.iter().map(|a| a * a).sum::<f64>().sqrt() / one;
+        Some(out)
+    }
+
     /// Measures the gain over frequency. `None` without points.
     pub fn response(&self) -> Option<Response> {
         let db = self.decibels();
@@ -285,6 +366,59 @@ pub fn axis(plot: &Plot) -> Option<&Signal> {
     let is_axis =
         matches!(first.kind.as_str(), "time" | "frequency") || first.name.ends_with("-sweep");
     is_axis.then_some(first)
+}
+
+/// The lowest and the highest of some curves at each place of `xs`, where `curves` has the places and values of each. Places
+/// outside of a curve do not count for it, and one that is outside of all has no entry.
+pub fn envelope(xs: &[f64], curves: &[(&[f64], &[f64])]) -> Vec<[f64; 3]> {
+    let mut ends: Vec<Option<(f64, f64)>> = vec![None; xs.len()];
+    for (own, values) in curves {
+        // Both axes rise, so one walk along them is enough.
+        let mut at = 0;
+        for (x, end) in xs.iter().zip(&mut ends) {
+            while own.get(at + 1).is_some_and(|next| next < x) {
+                at += 1;
+            }
+            let pair = (own.get(at..at + 2), values.get(at..at + 2));
+            let value = match pair {
+                (Some([a, b]), Some([y, z])) if a <= x && x <= b => {
+                    if b > a {
+                        y + (z - y) * (x - a) / (b - a)
+                    } else {
+                        *y
+                    }
+                }
+                _ => continue,
+            };
+            if value.is_finite() {
+                *end = Some(end.map_or((value, value), |(low, high)| {
+                    (low.min(value), high.max(value))
+                }));
+            }
+        }
+    }
+    let known = xs
+        .iter()
+        .zip(ends)
+        .filter_map(|(x, end)| end.map(|(low, high)| [*x, low, high]));
+    known.collect()
+}
+
+/// The content of a signal at a frequency and its multiples.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct Harmonics {
+    /// The frequency of the first harmonic.
+    pub fundamental: f64,
+    /// The mean over the periods that were looked at.
+    pub mean: f64,
+    /// The amplitude of the first harmonic and of its multiples, as the peak of each sine.
+    pub amplitudes: Vec<f64>,
+    /// The phase of each sine in degrees.
+    pub phases: Vec<f64>,
+    /// The total harmonic distortion: the root of the squares of all but the first, as a share of the first.
+    pub distortion: f64,
 }
 
 /// At most `most` points that draw like all of them: of each group of neighbours the lowest and the highest stay.
@@ -404,9 +538,10 @@ struct Parser<'p, 't> {
     text: &'t str,
     rest: &'t str,
     depth: u32,
+    used: Vec<&'p str>,
 }
 
-impl Parser<'_, '_> {
+impl<'p> Parser<'p, '_> {
     fn fail(&self) -> Error {
         Error::Signal(format!("{:?} is no signal or expression", self.text))
     }
@@ -522,32 +657,37 @@ impl Parser<'_, '_> {
         self.signal(name)
     }
 
-    fn signal(&self, name: &str) -> Result<Term, Error> {
-        let of = |s: &Signal| Term {
-            real: Values(s.real.clone()),
-            imaginary: Values(s.imaginary.clone()),
-            unit: unit_of(s),
-        };
+    fn signal(&mut self, name: &str) -> Result<Term, Error> {
         if let Some(found) = find(self.plot, name) {
-            return Ok(of(found));
+            return Ok(self.term(found));
         }
         // V(a, b) is the difference, and ground is no signal.
         let inner = name.get(1..).filter(|_| name.starts_with(['v', 'V']));
         let inner = inner.and_then(|n| n.strip_prefix('(')?.strip_suffix(')'));
         if let Some(inner) = inner {
             let (a, b) = inner.split_once(',').unwrap_or((inner, "0"));
-            let node = |node: &str| {
-                let node = node.trim();
-                if node == "0" || node.eq_ignore_ascii_case("gnd") {
-                    return Some(plain(0.0));
-                }
-                find(self.plot, &format!("v({node})")).map(of)
-            };
-            if let (Some(a), Some(b)) = (node(a), node(b)) {
+            if let (Some(a), Some(b)) = (self.node(a), self.node(b)) {
                 return Ok(a.with(&b, "V", |a, b| [a[0] - b[0], a[1] - b[1]]));
             }
         }
         Err(Error::Signal(unknown(self.plot, name)))
+    }
+
+    fn node(&mut self, node: &str) -> Option<Term> {
+        let node = node.trim();
+        if node == "0" || node.eq_ignore_ascii_case("gnd") {
+            return Some(plain(0.0));
+        }
+        find(self.plot, &format!("v({node})")).map(|s| self.term(s))
+    }
+
+    fn term(&mut self, signal: &'p Signal) -> Term {
+        self.used.push(&signal.name);
+        Term {
+            real: Values(signal.real.clone()),
+            imaginary: Values(signal.imaginary.clone()),
+            unit: unit_of(signal),
+        }
     }
 }
 
@@ -586,6 +726,8 @@ pub fn unit_of(signal: &Signal) -> &'static str {
         "power" => "W",
         "time" => "s",
         "frequency" => "Hz",
+        "impedance" => "Ω",
+        "admittance" => "S",
         _ => "",
     }
 }
@@ -695,6 +837,7 @@ mod tests {
             .collect();
         Plot {
             name: "Transient Analysis".into(),
+            part: String::new(),
             signals: vec![
                 signal("time", "time", time),
                 signal("v(/a+b)", "voltage", sine),
@@ -767,6 +910,7 @@ mod tests {
         out.imaginary = imaginary;
         let plot = Plot {
             name: "AC Analysis".into(),
+            part: String::new(),
             signals: vec![signal("frequency", "frequency", x), out],
         };
         let got = Wave::of(&plot, "v(out)").unwrap().response().unwrap();
@@ -797,6 +941,7 @@ mod tests {
     fn an_operating_point_has_no_axis() {
         let plot = Plot {
             name: "Operating Point".into(),
+            part: String::new(),
             signals: vec![signal("v(a)", "voltage", vec![3.0])],
         };
         let wave = Wave::of(&plot, "v(a)").unwrap();
@@ -804,5 +949,72 @@ mod tests {
         let got = wave.measure(false).unwrap();
         assert!(near(got.last, 3.0) && got.mean.is_none());
         assert_eq!(wave.at(0.0), None);
+    }
+
+    fn plot(signals: Vec<(&str, &str, Vec<f64>)>) -> Plot {
+        let signals = signals
+            .into_iter()
+            .map(|(name, kind, real)| signal(name, kind, real));
+        Plot {
+            name: "Made".into(),
+            signals: signals.collect(),
+            ..Plot::default()
+        }
+    }
+
+    #[test]
+    fn harmonics_of_a_sum_of_sines_and_of_a_square() {
+        let time: Vec<f64> = (0..=5000).map(|i| f64::from(i) * 1e-6).collect();
+        let turn = |t: f64, n: f64| (std::f64::consts::TAU * 1000.0 * n * t).sin();
+        let y = time
+            .iter()
+            .map(|t| 0.5 + 2.0 * turn(*t, 1.0) + 0.2 * turn(*t, 3.0))
+            .collect();
+        let plot = plot(vec![("time", "time", time), ("v(a)", "voltage", y)]);
+        let wave = Wave::of(&plot, "V(a)").unwrap();
+        for fundamental in [None, Some(1000.0)] {
+            let found = wave.harmonics(fundamental, 5).unwrap();
+            let near = |a: f64, b: f64| (a - b).abs() < 2e-3;
+            assert!(
+                near(found.mean, 0.5) && near(found.distortion, 0.1),
+                "{found:?}"
+            );
+            assert!(
+                near(found.amplitudes[0], 2.0)
+                    && near(found.amplitudes[1], 0.0)
+                    && near(found.amplitudes[2], 0.2)
+            );
+            assert!(found.phases[0].abs() < 0.5, "{found:?}");
+        }
+        assert_eq!(wave.harmonics(Some(10.0), 5), None);
+    }
+
+    #[test]
+    fn an_envelope_has_the_ends_of_all_curves() {
+        let (x, other) = ([0.0, 1.0, 2.0, 3.0], [0.0, 2.0]);
+        let found = envelope(&x, &[(&x, &[0.0, 1.0, 2.0, 3.0]), (&other, &[4.0, 0.0])]);
+        assert_eq!(
+            found,
+            [
+                [0.0, 0.0, 4.0],
+                [1.0, 1.0, 2.0],
+                [2.0, 0.0, 2.0],
+                [3.0, 3.0, 3.0]
+            ]
+        );
+    }
+
+    #[test]
+    fn an_expression_names_what_it_needs() {
+        let plot = plot(vec![
+            ("time", "time", vec![0.0]),
+            ("v(a)", "voltage", vec![1.0]),
+            ("i(r1)", "current", vec![1.0]),
+        ]);
+        assert_eq!(
+            Wave::needs(&plot, "V(a, 0) * I(R1) / 2").unwrap(),
+            ["v(a)", "i(r1)"]
+        );
+        assert!(Wave::needs(&plot, "V(b)").is_err());
     }
 }

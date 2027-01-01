@@ -41,6 +41,7 @@ pub mod element;
 pub mod engine;
 pub mod number;
 pub mod raw;
+pub mod study;
 pub mod wave;
 
 use ecad_model::Diagnostic;
