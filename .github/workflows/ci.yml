@@ -64,5 +64,11 @@ jobs:
         run: >-
           python3 scripts/clean-build.py clippy --locked --all-targets -- -D warnings
           ::: clippy --locked -p schematic-tools --no-default-features -- -D warnings
-          ::: check --locked -p schematic-tools --target wasm32-unknown-unknown
+          ::: check --locked -p schematic-tools -p spice-run --target wasm32-unknown-unknown
           ::: test --locked
+      - name: Run circuits in ngspice
+        working-directory: schematic-tools-rust
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends ngspice libngspice0
+          python3 scripts/clean-build.py test --locked -p ngspice-host --test ngspice -- --ignored

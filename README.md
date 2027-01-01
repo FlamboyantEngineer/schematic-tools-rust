@@ -8,6 +8,9 @@ Schematic symbols with their simulation models, for KiCad and Altium libraries.
   list, `spice` reads, checks and edits SPICE model files, `simulation` connects a model to a
   symbol's pins, `ibis` reads IBIS files, `edit` changes symbols of a library, and `pads` compares a
   symbol with a footprint.
+- `crates/spice-run` (`spice-run`): runs a netlist in ngspice, reads the results and measures them. It also lists the
+  sources and basic elements with their parameters in KiCad and Altium. See [simulation](docs/simulation.md).
+- `crates/ngspice-host` (`ngspice-host`): loads the ngspice library that comes with KiCad, in a program of its own.
 - `crates/schematic-cli` (binary `schtool`): the command line.
 
 ```sh

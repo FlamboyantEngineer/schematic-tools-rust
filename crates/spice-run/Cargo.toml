@@ -1,0 +1,25 @@
+[package]
+name = "spice-run"
+description = "Runs circuits in ngspice, with the library that KiCad brings along or the program, and measures the results"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://github.com/FlamboyantEngineer/schematic-tools-rust/blob/HEAD/docs/simulation.md"
+readme = "../../README.md"
+keywords = ["spice", "ngspice", "simulation", "kicad", "eda"]
+categories = ["science", "simulation"]
+
+[dependencies]
+ecad-model = { workspace = true }
+serde = { workspace = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tempfile = "3"
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true
