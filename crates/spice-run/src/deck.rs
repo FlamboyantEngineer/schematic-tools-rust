@@ -236,6 +236,8 @@ impl Deck {
                 .filter(|e| !e.starts_with(['K', 'k', 'A', 'a']));
             own.extend(parts.map(|e| format!(".probe p({e})")));
         }
+        // KiCad asks for the powers that its workbook plots. ngspice stops when it is asked twice.
+        own.retain(|o| !lines.iter().any(|l| l.trim().eq_ignore_ascii_case(o)));
         for line in lines
             .into_iter()
             .chain(own)
@@ -478,6 +480,18 @@ R9 a b 1
         assert!(text.contains(".include \"lib/models/diode.mod\"\n"));
         assert!(text.ends_with(".probe alli\n.probe p(V1)\n.probe p(R1)\n.probe p(MQ2)\n.probe p(XU1)\n.save all\n.op\n.end\n"));
         assert!(!text.contains("shell") && !text.contains(".tran"));
+    }
+
+    #[test]
+    fn what_the_netlist_measures_is_not_asked_for_twice() {
+        let deck = deck("R1 in 0 1k\n.probe P(r1)\n").unwrap();
+        let probes = Probes {
+            currents: true,
+            powers: true,
+        };
+        let text = deck.text(&".op".parse().unwrap(), &[], probes).unwrap();
+        assert_eq!(text.to_lowercase().matches("p(r1)").count(), 1, "{text}");
+        assert!(text.contains(".probe alli\n"));
     }
 
     #[test]
