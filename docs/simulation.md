@@ -101,7 +101,8 @@ Designer.
 KiCad has no field for the initial voltage of a capacitor. With `c=1u ic=5` it writes both as they are, which ngspice
 reads, but it leaves the `C` out in front of a name such as `U1`. `c="1u ic=5"` gives the right line, so
 `Element::kicad_fields` writes that, and `read_kicad` takes both. ngspice reads such a text itself, so its numbers are
-written for SPICE: `10M` as `1e7`. A net of `.ic` or `.nodeset` that is not in the circuit gives a note.
+written for SPICE: `10M` as `1e7`. Changing the initial voltage of a net affects the top level only.
+A net with the same name inside a subcircuit keeps its own initial voltage. A net of `.ic` or `.nodeset` that is not in the circuit gives a note.
 
 ## Switches
 
@@ -112,8 +113,10 @@ written for SPICE: `10M` as `1e7`. A net of `.ic` or `.nodeset` that is not in t
 | `timed-switch` | `R`, `=` with `R='time < 1m ? 1G : 10m'` | It can change back at a second time. |
 
 KiCad 11.0.0-rc1 has a switch that a current controls (`SW`, `I`), but its netlist lacks the name of the measuring source and the
-nets of the control pins. Such a netlist is refused with `Error::Circuit`. The two formulas are resistors for KiCad, so
-its own simulator runs them as well. `read_kicad` finds the switch in the formula. The formula of a resistor has to be in
+nets of the control pins. A missing source at the top level gives `Error::Circuit`. A subcircuit can have its own
+measuring source. The two formulas are resistors for KiCad, so its own simulator runs them as well. `read_kicad` finds
+the switch in the formula and keeps any other parameters in `Sim.Params`. If a separate parameter has the same name as
+a switch setting, `read_kicad` leaves the resistor as is to avoid changing its meaning. The formula of a resistor has to be in
 `R='…'`: KiCad writes the text as it is, and ngspice does not read a bare formula.
 
 `VSWITCH` and `ISWITCH` are models of PSpice, which ngspice reads only in a mode for PSpice. `Deck::compatibility` adds that
