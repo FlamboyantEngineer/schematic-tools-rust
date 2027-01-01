@@ -40,6 +40,9 @@ so what was checked is what runs.
 | `.model`, `.param`, `.subckt`, `.func`, `.ic`, `.options` and the like | Stay. |
 | Any other line with a dot | Left out with a note, such as `.backanno` of LTspice. |
 
+`.disto` needs to know which sources have its tones, for which schematics have no word. When no source has a `distof1`,
+each source with an `AC` value gets it as its tone.
+
 Each analysis is a run of its own, so that one that fails does not take the others with it. Each variant changes values
 of elements (`C1` to `1n`), parameters of elements (`M1`, `W`), of sources (`V1`, `ampl`) or of a `.model` (`DX`, `IS`),
 a `.param`, or the temperature (`TEMP`). A number in a change is read as on a schematic: `10M` is ten million, which SPICE
@@ -80,7 +83,8 @@ total harmonic distortion. `envelope` has the lowest and the highest of several 
 `element` lists sources and basic elements with the names of their parameters in KiCad (`Sim.Params`) and in Altium (the
 parameters of a `SIM` model). KiCad writes the parameters of a source in order and leaves out those that are missing, which
 moves the others to a wrong place: `y1=0 y2=5 per=1m` becomes `PULSE( 0 5 1m )`, a delay of 1 ms. `Element::complete`
-fills the gaps. Every default of the table was exported by KiCad 11 and gave the SPICE line that it should.
+fills the gaps. A DC or sine voltage source takes `portnum` and `z0`, which `.sp` needs. KiCad writes them at a wrong place
+for a pulse, so the table has them only for those two. Every default of the table was exported by KiCad 11 and gave the SPICE line that it should.
 
 The names in Altium's models come from its documentation and published libraries. They were not tried in Altium
 Designer.

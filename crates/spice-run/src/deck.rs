@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use ecad_model::Diagnostic;
 
-use crate::analysis::{Analysis, words};
+use crate::analysis::{Analysis, Kind, words};
 use crate::study::{Sweep, TEMPERATURE};
 use crate::{Error, codes, element, number};
 
@@ -312,6 +312,9 @@ impl Deck {
         for change in changes {
             self.change(&mut lines, change)?;
         }
+        if analysis.kind() == Kind::Distortion {
+            self.give_tones(&mut lines);
+        }
         // The first line is the title. A file whose first line is `*ng_script` would be run as commands.
         let mut out = String::from(".title PCB simulation\n");
         let mut own = Vec::new();
@@ -337,6 +340,28 @@ impl Deck {
         }
         out.push_str(".end\n");
         Ok(out)
+    }
+
+    /// Distortion needs to know which sources have its tones, which schematics have no word for. Without any the small signals
+    /// of `.ac` are the first tone.
+    fn give_tones(&self, lines: &mut [String]) {
+        let has = |line: &str, word: &str| {
+            let mut words = line.split_whitespace();
+            words.any(|w| w.eq_ignore_ascii_case(word))
+        };
+        let sources = || outside(&self.lines);
+        if sources().any(|i| lines.get(i).is_some_and(|l| has(l, "distof1"))) {
+            return;
+        }
+        for i in sources() {
+            if let Some(line) = lines.get_mut(i).filter(|l| is_source(l) && has(l, "ac")) {
+                let words = line.split_whitespace();
+                let mut words = words.skip_while(|w| !w.eq_ignore_ascii_case("ac"));
+                let size = words.nth(1).filter(|w| number::parse(w).is_some());
+                let tone = format!(" distof1 {}", size.unwrap_or("1"));
+                line.push_str(&tone);
+            }
+        }
     }
 
     fn change(&self, lines: &mut Vec<String>, change: &Change) -> Result<(), Error> {
@@ -735,6 +760,21 @@ R9 a b 1
             })
         };
         Deck::read(text, "lib", &mut files)
+    }
+
+    #[test]
+    fn distortion_takes_the_small_signals_as_its_tone() {
+        let text = |netlist: &str, line: &str| {
+            let deck = deck(netlist).unwrap();
+            let analysis = line.parse().unwrap();
+            deck.text(&analysis, &[], Probes::default()).unwrap()
+        };
+        let plain = "V1 a 0 DC 1 AC 0.5\nV2 b 0 5\nR1 a b 1";
+        let asked = text(plain, ".disto dec 2 10 1k");
+        assert!(asked.contains("AC 0.5 distof1 0.5\nV2 b 0 5\n"), "{asked}");
+        assert!(!text(plain, ".ac dec 2 10 1k").contains("distof1"));
+        let own = "V1 a 0 AC 1 distof1 2\nV2 b 0 AC 1";
+        assert!(text(own, ".disto dec 2 10 1k").contains("AC 1\n"));
     }
 
     fn change(name: &str, parameter: Option<&str>, value: &str) -> Change {

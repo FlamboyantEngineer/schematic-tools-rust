@@ -149,7 +149,7 @@ const SOURCE: &[&str] = &["+", "-"];
 
 /// The sources, once for voltages and once for currents.
 macro_rules! sources {
-    ($name:ident, $id:literal, $word:literal, $device:literal, $kind:literal, $unit:literal, $letter:literal) => {
+    ($name:ident, $id:literal, $word:literal, $device:literal, $kind:literal, $unit:literal, $letter:literal $(, $port:expr)*) => {
         const $name: &[Element] = &[
             Element {
                 id: concat!($id, "-dc"),
@@ -161,6 +161,7 @@ macro_rules! sources {
                     needed("dc", "Value", "DC value", $unit, "0"),
                     given("ac", "AC Magnitude", "AC magnitude", $unit),
                     given("ph", "AC Phase", "AC phase", "°"),
+                    $($port,)*
                 ],
                 altium: Some(AltiumModel {
                     kind: $kind,
@@ -184,6 +185,7 @@ macro_rules! sources {
                     placed("phase", "Phase", "Phase", "°"),
                     given("ac", "AC Magnitude", "AC magnitude", $unit),
                     given("ph", "AC Phase", "AC phase", "°"),
+                    $($port,)*
                 ],
                 altium: Some(AltiumModel {
                     kind: $kind,
@@ -386,7 +388,10 @@ sources!(
     "V",
     "Voltage Source",
     "V",
-    "v"
+    "v",
+    // KiCad writes them behind the numbers of a pulse too, where ngspice takes them for the number of pulses.
+    given("portnum", "", "RF port number", ""),
+    given("z0", "", "RF port impedance", "Ω")
 );
 sources!(
     CURRENT,
@@ -677,7 +682,12 @@ impl Parameter {
         }
         let is_name = |t: &str| t.starts_with('{') && t.ends_with('}') && t.len() > 2;
         let fits = match self.value {
-            Value::Number => number::parse(value).is_some() || is_name(value),
+            // As the schematic has it: 4k7 and 100 nF are numbers there.
+            Value::Number => {
+                number::parse(value).is_some()
+                    || number::schematic(value).is_some()
+                    || is_name(value)
+            }
             Value::Expression => !value.is_empty(),
             Value::Pairs => {
                 let words: Vec<&str> = value
@@ -778,6 +788,12 @@ mod tests {
             "v=\"V(a)*2\""
         );
         assert_eq!(params("resistor", &[("r", "{R1}")]).unwrap(), "r={R1}");
+        assert_eq!(
+            params("voltage-dc", &[("portnum", "1"), ("z0", "50")]).unwrap(),
+            "dc=0 portnum=1 z0=50"
+        );
+        assert!(params("current-dc", &[("portnum", "1")]).is_err());
+        assert_eq!(params("resistor", &[("r", "4k7")]).unwrap(), "r=4k7");
     }
 
     #[test]
