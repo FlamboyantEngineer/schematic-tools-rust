@@ -540,7 +540,7 @@ const PASSIVE: &[Element] = &[
         kind: "=",
         pins: SOURCE,
         parameters: &[
-            text("source", "", "Measured in source", "V1", Value::Source),
+            text("source", "", "Measured in source", "", Value::Source),
             needed("thr", "", "On above", "A", "10m"),
             needed("ron", "", "Resistance when on", "Ω", "10m"),
             needed("roff", "", "Resistance when off", "Ω", "1G"),
@@ -790,6 +790,12 @@ impl Element {
                 Written::Given => value.is_some(),
             };
             if is_written {
+                if value.is_none() && parameter.value == Value::Source {
+                    return Err(Error::Change(format!(
+                        "{} needs {}: name the voltage source that measures the current",
+                        self.label, parameter.key
+                    )));
+                }
                 let value = value.unwrap_or_else(|| parameter.default.to_owned());
                 out.push((parameter.key, value));
                 // The number of pulses has a place too; magnitude and phase have words of their own.
@@ -1084,13 +1090,21 @@ mod tests {
         let mut ids = std::collections::BTreeSet::new();
         for element in all() {
             assert!(ids.insert(element.id), "{}", element.id);
+            // Only a source whose current is measured has to be named.
+            let sources = element
+                .parameters
+                .iter()
+                .filter(|p| p.value == Value::Source);
+            let sources: Vec<_> = sources.map(|p| (p.key, "V1")).collect();
+            assert_eq!(element.complete([]).is_ok(), sources.is_empty());
+            let given = || sources.iter().copied();
             // The fields say what they were made from.
-            let fields = element.kicad_fields([], &[]).unwrap();
+            let fields = element.kicad_fields(given(), &[]).unwrap();
             let text = |i: usize| fields[i].1.as_deref().unwrap_or_default();
             let (read, values) = read_kicad(text(0), text(1), text(2));
             assert_eq!(read, Some(element));
             let values = values.iter().map(|(k, v)| (k.as_str(), v.as_str()));
-            assert_eq!(element.complete(values), element.complete([]));
+            assert_eq!(element.complete(values), element.complete(given()));
             if let Some(a) = element.altium {
                 assert_eq!(of_altium(a.kind, a.sub_kind), Some(element));
             }
