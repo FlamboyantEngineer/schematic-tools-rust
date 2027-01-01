@@ -237,7 +237,7 @@ impl Engine {
 
         let mut head = vec!["set appendwrite".to_owned()];
         head.extend(
-            job.compatibility
+            deck.compatibility(job.compatibility)
                 .behavior()
                 .map(|b| format!("set ngbehavior={b}")),
         );
@@ -262,7 +262,8 @@ impl Engine {
                 }
                 script.extend(["destroy all".into(), "remcirc".into()]);
                 scripts.push(script);
-                runs.push((first + variant, analysis));
+                let advice = deck.advice(analysis, changes, job.compatibility);
+                runs.push((first + variant, analysis, advice));
             }
         }
         let stop = || shared.halt.load(Ordering::Relaxed);
@@ -287,8 +288,9 @@ impl Engine {
             said.push_str(&more);
         }
 
-        let runs = runs.into_iter().enumerate().map(|(i, (variant, analysis))| {
+        let runs = runs.into_iter().enumerate().map(|(i, (variant, analysis, advice))| {
             let mut run = result(&place.join(format!("{i}.raw")), variant, analysis, part(&said, i));
+            run.notes.extend(advice);
             if variant > 0 && !job.signals.is_empty() {
                 for plot in &mut run.plots {
                     keep(plot, &job.signals);

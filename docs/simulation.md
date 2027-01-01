@@ -45,7 +45,7 @@ each source with an `AC` value gets it as its tone.
 
 Each analysis is a run of its own, so that one that fails does not take the others with it. Each variant changes values
 of elements (`C1` to `1n`), parameters of elements (`M1`, `W`), of sources (`V1`, `ampl`) or of a `.model` (`DX`, `IS`),
-a `.param`, or the temperature (`TEMP`). A number in a change is read as on a schematic: `10M` is ten million, which SPICE
+a `.param`, the temperature (`TEMP`), or the voltage that a net starts with (`V(/out)`). A number in a change is read as on a schematic: `10M` is ten million, which SPICE
 reads as a hundredth, and `4k7` is 4700. Numbers of the netlist itself are those of SPICE.
 
 The currents into all pins are `i(r1)` and `i(q1:c)`, the powers `r1:power`. `.probe alli` gives the first; the powers
@@ -89,6 +89,38 @@ with fewer than two ports, which is refused before it starts. Every default of t
 
 The names in Altium's models come from its documentation and published libraries. They were not tried in Altium
 Designer.
+
+## Initial conditions
+
+| Given as | Counts |
+| --- | --- |
+| Initial voltage of a capacitor, initial current of an inductor (`C1`, `ic`) | In `.tran … uic` only. ngspice ignores it without a word otherwise, and `Run::notes` says so. |
+| `.ic V(/out)=3` on the schematic, or a change of `V(/out)` | In every `.tran`: with `uic` as the start, without it held while the operating point is found. |
+| `.nodeset V(/out)=3` | As a first guess of the operating point. |
+
+KiCad has no field for the initial voltage of a capacitor. With `c=1u ic=5` it writes both as they are, which ngspice
+reads, but it leaves the `C` out in front of a name such as `U1`. `c="1u ic=5"` gives the right line, so
+`Element::kicad_fields` writes that, and `read_kicad` takes both. ngspice reads such a text itself, so its numbers are
+written for SPICE: `10M` as `1e7`. A net of `.ic` or `.nodeset` that is not in the circuit gives a note.
+
+## Switches
+
+| Element | In KiCad | Notes |
+| --- | --- | --- |
+| `voltage-controlled-switch` | `SW`, `V` | The initial state (`ic=on`) counts while the control is inside of the hysteresis. |
+| `current-controlled-switch` | `R`, `=` with `R='i(V1) > 10m ? 10m : 1G'` | It names the voltage source that measures the current and has no hysteresis. |
+| `timed-switch` | `R`, `=` with `R='time < 1m ? 1G : 10m'` | It can change back at a second time. |
+
+KiCad 11.0.0-rc1 has a switch that a current controls (`SW`, `I`), but its netlist lacks the name of the measuring source and the
+nets of the control pins. Such a netlist is refused with `Error::Circuit`. The two formulas are resistors for KiCad, so
+its own simulator runs them as well. `read_kicad` finds the switch in the formula. The formula of a resistor has to be in
+`R='…'`: KiCad writes the text as it is, and ngspice does not read a bare formula.
+
+`VSWITCH` and `ISWITCH` are models of PSpice, which ngspice reads only in a mode for PSpice. `Deck::compatibility` adds that
+mode to the one that was asked for, and `Run::notes` says so.
+
+Altium's own switches, and its parts for initial conditions (`.IC`, `.NS`), are not in the table: how its files name them
+was not found in its documentation.
 
 ## Tests
 

@@ -5,6 +5,7 @@
 
 use serde::Serialize;
 
+use crate::analysis::words;
 use crate::{Error, number};
 
 /// A parameter of an [`Element`].
@@ -49,6 +50,26 @@ pub enum Value {
     Pairs,
     /// An expression of voltages and currents, `V(in)*2`.
     Expression,
+    /// `on` or `off`.
+    State,
+    /// The name of a voltage source, whose current is measured.
+    Source,
+}
+
+/// How KiCad gets the values of an [`Element`] into a line that ngspice reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// Each as `key=value`.
+    Pairs,
+    /// The main value with all others behind it in one text, `c="1u ic=5"`. KiCad writes `c=1u ic=5` as it is, without
+    /// its letter in front of a name such as `U1`.
+    Behind,
+    /// `r="R='V(a)*1k'"`. KiCad writes the text as it is, and ngspice wants the letter and the quotes.
+    Formula,
+    /// A formula of the time.
+    Timed,
+    /// A formula of a current.
+    OfCurrent,
 }
 
 /// How Altium stores an [`Element`].
@@ -403,6 +424,9 @@ sources!(
     "i"
 );
 
+pub(crate) const CURRENT_SWITCH: &str = "current-controlled-switch";
+const TIMED_SWITCH: &str = "timed-switch";
+
 const PASSIVE: &[Element] = &[
     Element {
         id: "resistor",
@@ -445,7 +469,10 @@ const PASSIVE: &[Element] = &[
         device: "C",
         kind: "",
         pins: SOURCE,
-        parameters: &[needed("c", "Value", "Capacitance", "F", "1u")],
+        parameters: &[
+            needed("c", "Value", "Capacitance", "F", "1u"),
+            given("ic", "Initial Voltage", "Initial voltage", "V"),
+        ],
         altium: Some(AltiumModel {
             kind: "General",
             sub_kind: "Capacitor",
@@ -459,7 +486,10 @@ const PASSIVE: &[Element] = &[
         device: "L",
         kind: "",
         pins: SOURCE,
-        parameters: &[needed("l", "Value", "Inductance", "H", "1u")],
+        parameters: &[
+            needed("l", "Value", "Inductance", "H", "1u"),
+            given("ic", "Initial Current", "Initial current", "A"),
+        ],
         altium: Some(AltiumModel {
             kind: "General",
             sub_kind: "Inductor",
@@ -496,6 +526,38 @@ const PASSIVE: &[Element] = &[
             needed("his", "", "Hysteresis", "V", "0.1"),
             needed("ron", "", "Resistance when on", "Ω", "10m"),
             needed("roff", "", "Resistance when off", "Ω", "1G"),
+            Parameter {
+                value: Value::State,
+                ..given("ic", "", "Initial state", "")
+            },
+        ],
+        altium: None,
+    },
+    Element {
+        id: CURRENT_SWITCH,
+        label: "Switch controlled by a current",
+        device: "R",
+        kind: "=",
+        pins: SOURCE,
+        parameters: &[
+            text("source", "", "Measured in source", "V1", Value::Source),
+            needed("thr", "", "On above", "A", "10m"),
+            needed("ron", "", "Resistance when on", "Ω", "10m"),
+            needed("roff", "", "Resistance when off", "Ω", "1G"),
+        ],
+        altium: None,
+    },
+    Element {
+        id: TIMED_SWITCH,
+        label: "Switch that changes at a time",
+        device: "R",
+        kind: "=",
+        pins: SOURCE,
+        parameters: &[
+            needed("time", "", "Changes at", "s", "1m"),
+            given("back", "", "Changes back at", "s"),
+            needed("before", "", "Resistance before", "Ω", "1G"),
+            needed("after", "", "Resistance after", "Ω", "10m"),
         ],
         altium: None,
     },
@@ -523,10 +585,146 @@ pub fn by_id(id: &str) -> Option<&'static Element> {
     all().find(|e| e.id == id)
 }
 
-/// The element of a KiCad symbol with this `Sim.Device` and `Sim.Type`.
+/// The element of a KiCad symbol with this `Sim.Device` and `Sim.Type`. [`read_kicad`] knows more of them: some switches
+/// are resistors with a formula.
 pub fn of_kicad(device: &str, kind: &str) -> Option<&'static Element> {
     let (device, kind) = (device.trim(), kind.trim());
     all().find(|e| e.device.eq_ignore_ascii_case(device) && e.kind.eq_ignore_ascii_case(kind))
+}
+
+/// What the fields `Sim.Device`, `Sim.Type` and `Sim.Params` of a KiCad symbol say: the element, if it is one, and its
+/// parameters by [`Parameter::key`], with those that the element does not know under their own names.
+///
+/// ```
+/// let (element, values) = spice_run::element::read_kicad("C", "", "c=\"1u ic=5\"");
+/// assert_eq!(element.map(|e| e.id), Some("capacitor"));
+/// assert_eq!(values[1], ("ic".to_owned(), "5".to_owned()));
+/// ```
+pub fn read_kicad(
+    device: &str,
+    kind: &str,
+    params: &str,
+) -> (Option<&'static Element>, Vec<(String, String)>) {
+    let params = read_params(params);
+    let Some(element) = of_kicad(device, kind) else {
+        return (None, params);
+    };
+    let main = element.parameters.first().map_or("", |p| p.key);
+    let is_main = |key: &str| key.eq_ignore_ascii_case(main);
+    match element.form() {
+        Form::Behind => {
+            let all = params.into_iter().flat_map(|(key, value)| {
+                if is_main(&key) {
+                    return element.read_value(&value);
+                }
+                vec![(element.own_key(&key), value)]
+            });
+            (Some(element), all.collect())
+        }
+        Form::Formula => {
+            let formula = params.iter().find(|(key, _)| is_main(key));
+            let formula = formula.map_or("", |(_, value)| of_formula(value));
+            let switch = read_timed(formula).map(|v| (TIMED_SWITCH, v));
+            let switch =
+                switch.or_else(|| read_current_switch(formula).map(|v| (CURRENT_SWITCH, v)));
+            if let Some((id, values)) = switch {
+                let values = values
+                    .into_iter()
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()));
+                return (by_id(id), values.collect());
+            }
+            let all = params.iter().map(|(key, value)| {
+                let value = if is_main(key) { formula } else { value };
+                (element.own_key(key), value.to_owned())
+            });
+            (Some(element), all.collect())
+        }
+        _ => {
+            let all = params.into_iter().map(|(k, v)| (element.own_key(&k), v));
+            (Some(element), all.collect())
+        }
+    }
+}
+
+/// The formula in `R='V(a)*1k'`. A text without the letter and the quotes is one already.
+fn of_formula(text: &str) -> &str {
+    let text = text.trim();
+    let inner = text.strip_prefix(['R', 'r']).and_then(|rest| {
+        let rest = rest.trim_start().strip_prefix('=')?.trim();
+        rest.strip_prefix('\'')?.strip_suffix('\'')
+    });
+    inner.unwrap_or(text).trim()
+}
+
+/// The time in `time < 1m`.
+fn until(text: &str) -> Option<&str> {
+    let behind = text.trim_start().strip_prefix("time")?.trim_start();
+    Some(behind.strip_prefix('<')?.trim())
+}
+
+/// The values of a switch that changes at a time: `time < 1m ? 1G : 10m`, or `time < 1m ? 1G : time < 2m ? 10m : 1G`.
+fn read_timed(formula: &str) -> Option<Vec<(&'static str, &str)>> {
+    let (first, rest) = formula.split_once('?')?;
+    let time = until(first)?;
+    let (before, rest) = rest.split_once(':')?;
+    let mut out = vec![("time", time)];
+    let after = match rest.split_once('?') {
+        Some((second, rest)) => {
+            let (after, last) = rest.split_once(':')?;
+            if last.trim() != before.trim() {
+                return None;
+            }
+            out.push(("back", until(second)?));
+            after
+        }
+        None => rest,
+    };
+    out.extend([("before", before.trim()), ("after", after.trim())]);
+    out.iter().all(|(_, v)| is_number(v)).then_some(out)
+}
+
+/// The values of a switch that a current controls: `i(V1) > 10m ? 10m : 1G`.
+fn read_current_switch(formula: &str) -> Option<Vec<(&'static str, &str)>> {
+    let (condition, rest) = formula.split_once('?')?;
+    let (current, threshold) = condition.split_once('>')?;
+    let source = current.trim().strip_prefix(['i', 'I'])?.trim_start();
+    let source = source.strip_prefix('(')?.strip_suffix(')')?.trim();
+    let (on, off) = rest.split_once(':')?;
+    let values = [threshold.trim(), on.trim(), off.trim()];
+    let is_one = is_source_name(source) && values.iter().all(|v| is_number(v));
+    let [thr, ron, roff] = values;
+    is_one.then(|| {
+        vec![
+            ("source", source),
+            ("thr", thr),
+            ("ron", ron),
+            ("roff", roff),
+        ]
+    })
+}
+
+/// A number as SPICE or a schematic has it, or a `.param` or expression in braces.
+fn is_number(text: &str) -> bool {
+    let is_name = text.starts_with('{') && text.ends_with('}') && text.len() > 2;
+    is_name || number::parse(text).is_some() || number::schematic(text).is_some()
+}
+
+fn is_source_name(text: &str) -> bool {
+    let is_fine = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '-' | '/');
+    text.starts_with(char::is_alphabetic) && text.chars().all(is_fine)
+}
+
+/// A number for a text that KiCad gives to ngspice as it is, where `10M` would be a hundredth and a space an end.
+fn spice(text: &str) -> String {
+    let Some(value) = number::schematic(text) else {
+        return text.to_owned();
+    };
+    let short: String = text.split_whitespace().collect();
+    if number::parse(&short) == Some(value) {
+        short
+    } else {
+        number::written(value)
+    }
 }
 
 /// The element of an Altium model with this `Kind` and `SubKind`.
@@ -608,39 +806,158 @@ impl Element {
         Ok(out)
     }
 
+    fn form(&self) -> Form {
+        match self.id {
+            "resistor" | "capacitor" | "inductor" => Form::Behind,
+            "resistor-equation" => Form::Formula,
+            TIMED_SWITCH => Form::Timed,
+            CURRENT_SWITCH => Form::OfCurrent,
+            _ => Form::Pairs,
+        }
+    }
+
+    /// The name of a parameter in [`Self::parameters`], or as it is when the element does not know it.
+    fn own_key(&self, name: &str) -> String {
+        self.parameter(name).map_or(name, |p| p.key).to_owned()
+    }
+
+    /// The parameters in the value of a resistor, capacitor or inductor, which can have others behind it: `1u ic=5`.
+    pub fn read_value(&self, text: &str) -> Vec<(String, String)> {
+        let Some(main) = self.parameters.first() else {
+            return Vec::new();
+        };
+        let text = text.trim();
+        let mut from = 0;
+        let mut last = 0;
+        let mut end = text.len();
+        for word in words(text) {
+            let Some(at) = text.get(from..).and_then(|t| t.find(word)) else {
+                break;
+            };
+            let at = from + at;
+            if !word.starts_with(['{', '\'']) && word.contains('=') {
+                // The name can stand alone in front of `= 5`.
+                end = if word.starts_with('=') { last } else { at };
+                break;
+            }
+            last = at;
+            from = at + word.len();
+        }
+        let (value, others) = text.split_at_checked(end).unwrap_or((text, ""));
+        let others = read_params(others).into_iter();
+        std::iter::once((main.key.to_owned(), value.trim().to_owned()))
+            .filter(|(_, value)| !value.is_empty())
+            .chain(others.map(|(k, v)| (self.own_key(&k), v)))
+            .collect()
+    }
+
+    /// The value of a resistor, capacitor or inductor with its other parameters behind it, as [`Self::read_value`] takes
+    /// it. `None` for other elements, and for [`complete`](Self::complete) values that do not fit.
+    pub fn value_text<'v>(
+        &self,
+        values: impl IntoIterator<Item = (&'v str, &'v str)>,
+        others: &[(String, String)],
+    ) -> Option<String> {
+        let values = self.complete(values).ok()?;
+        (self.form() == Form::Behind).then(|| behind(&values, others))
+    }
+
     /// The fields of a KiCad symbol for these [`complete`](Self::complete) values: `Sim.Device`, `Sim.Type` and
-    /// `Sim.Params`. A field to take away has no value. `Sim.Pins` stays with the symbol.
+    /// `Sim.Params`. `others` are parameters that the element does not know and has beside them. A field to take away has
+    /// no value. `Sim.Pins` stays with the symbol.
     ///
     /// # Errors
     /// As [`Self::complete`].
     pub fn kicad_fields<'v>(
         &self,
         values: impl IntoIterator<Item = (&'v str, &'v str)>,
+        others: &[(String, String)],
     ) -> Result<Vec<(&'static str, Option<String>)>, Error> {
         let values = self.complete(values)?;
-        let pairs = values.iter().map(|(key, value)| {
+        let of = |key: &str| {
+            let found = values.iter().find(|(k, _)| *k == key);
+            found.map(|(_, v)| spice(v))
+        };
+        let needed = |key: &str| of(key).unwrap_or_default();
+        let formula = |text: String| {
+            if text.contains('\'') {
+                return Err(Error::Change(format!("{} has no quotes", self.label)));
+            }
+            Ok(vec![("r", format!("R='{text}'"))])
+        };
+        let is_behind = self.form() == Form::Behind && values.len() + others.len() > 1;
+        let values = match self.form() {
+            Form::Behind if is_behind => {
+                let main = self.parameters.first().map_or("", |p| p.key);
+                vec![(main, behind(&values, others))]
+            }
+            Form::Behind | Form::Pairs => values,
+            Form::Formula => {
+                let text = values.first().map_or("", |(_, value)| of_formula(value));
+                formula(text.to_owned())?
+            }
+            Form::Timed => {
+                let (time, before, after) = (needed("time"), needed("before"), needed("after"));
+                let later = match of("back") {
+                    Some(back) => {
+                        let times = (number::parse(&time), number::parse(&back));
+                        if matches!(times, (Some(first), Some(second)) if second <= first) {
+                            return Err(Error::Change(format!(
+                                "the switch changes at {time} first, and back at a later time than {back}"
+                            )));
+                        }
+                        format!("time < {back} ? {after} : {before}")
+                    }
+                    None => after,
+                };
+                formula(format!("time < {time} ? {before} : {later}"))?
+            }
+            Form::OfCurrent => {
+                let source = values.iter().find(|(k, _)| *k == "source");
+                let source = source.map_or("", |(_, v)| v.as_str());
+                // KiCad puts the letter in front of a source that is called `U1`.
+                let letter = if source.starts_with(['v', 'V']) {
+                    ""
+                } else {
+                    "V"
+                };
+                let (thr, ron, roff) = (needed("thr"), needed("ron"), needed("roff"));
+                formula(format!("i({letter}{source}) > {thr} ? {ron} : {roff}"))?
+            }
+        };
+        Ok(self.fields(&values, if is_behind { &[] } else { others }))
+    }
+
+    fn fields(
+        &self,
+        values: &[(&'static str, String)],
+        others: &[(String, String)],
+    ) -> Vec<(&'static str, Option<String>)> {
+        let values = values.iter().map(|(k, v)| (*k, v));
+        let others = others.iter().map(|(k, v)| (k.as_str(), v));
+        let pairs = values.chain(others).map(|(key, value)| {
             let is_plain = value
                 .chars()
-                .all(|c| !c.is_whitespace() && !matches!(c, '"' | '=' | '\\'));
-            if is_plain && self.takes_numbers(key) {
+                .all(|c| !c.is_whitespace() && !matches!(c, '"' | '=' | '\\' | '\''));
+            if is_plain && !value.is_empty() && !self.takes_text(key) {
                 format!("{key}={value}")
             } else {
                 format!("{key}=\"{}\"", value.replace('"', ""))
             }
         });
-        Ok(vec![
+        vec![
             ("Sim.Device", Some(self.device.to_owned())),
             (
                 "Sim.Type",
                 (!self.kind.is_empty()).then(|| self.kind.to_owned()),
             ),
             ("Sim.Params", Some(pairs.collect::<Vec<_>>().join(" "))),
-        ])
+        ]
     }
 
-    fn takes_numbers(&self, key: &str) -> bool {
+    fn takes_text(&self, key: &str) -> bool {
         self.parameter(key)
-            .is_some_and(|p| p.value == Value::Number)
+            .is_some_and(|p| matches!(p.value, Value::Pairs | Value::Expression))
     }
 
     /// The parameters of an Altium model for these [`complete`](Self::complete) values, by Altium's names.
@@ -680,15 +997,14 @@ impl Parameter {
         if value.contains(['\n', '\r', '"', '|']) {
             return Err(format!("{} is one line without quotes or bars", self.label));
         }
-        let is_name = |t: &str| t.starts_with('{') && t.ends_with('}') && t.len() > 2;
         let fits = match self.value {
             // As the schematic has it: 4k7 and 100 nF are numbers there.
-            Value::Number => {
-                number::parse(value).is_some()
-                    || number::schematic(value).is_some()
-                    || is_name(value)
-            }
+            Value::Number => is_number(value),
             Value::Expression => !value.is_empty(),
+            Value::State => ["on", "off"]
+                .iter()
+                .any(|state| value.eq_ignore_ascii_case(state)),
+            Value::Source => is_source_name(value),
             Value::Pairs => {
                 let words: Vec<&str> = value
                     .split(|c: char| c.is_whitespace() || c == ',')
@@ -702,7 +1018,7 @@ impl Parameter {
                 let rises = times.array_windows::<2>().all(|[a, b]| a < b);
                 let all = words
                     .iter()
-                    .all(|w| number::parse(w).is_some() || is_name(w));
+                    .all(|w| number::parse(w).is_some() || w.starts_with('{') && is_number(w));
                 !words.is_empty() && words.len().is_multiple_of(2) && all && rises
             }
         };
@@ -712,10 +1028,23 @@ impl Parameter {
         let wanted = match self.value {
             Value::Number => "a number such as 10k, or a parameter in braces such as {R}",
             Value::Expression => "an expression such as V(in)*2",
+            Value::State => "on or off",
+            Value::Source => "the name of a voltage source such as V1",
             Value::Pairs => "pairs of a time and a value with rising times, such as 0 0 1m 5",
         };
         Err(format!("{} is {wanted}, not {value:?}", self.label))
     }
+}
+
+/// The first value as a netlist has it, with the others as `name=value` behind it.
+fn behind(values: &[(&'static str, String)], others: &[(String, String)]) -> String {
+    let mut values = values.iter();
+    let mut out = values.next().map_or_else(String::new, |(_, v)| spice(v));
+    let others = others.iter().map(|(k, v)| (k.as_str(), v));
+    for (key, value) in values.map(|(k, v)| (*k, v)).chain(others) {
+        out.extend([" ", key, "=", &spice(value)]);
+    }
+    out
 }
 
 /// The values of a `Sim.Params` field: `dc=0 ampl=1 pwl="0 0 1m 1"`.
@@ -745,7 +1074,7 @@ mod tests {
     fn params(id: &str, values: &[(&str, &str)]) -> Result<String, String> {
         let element = by_id(id).unwrap();
         let fields = element
-            .kicad_fields(values.iter().copied())
+            .kicad_fields(values.iter().copied(), &[])
             .map_err(|e| e.to_string())?;
         Ok(fields[2].1.clone().unwrap())
     }
@@ -755,7 +1084,13 @@ mod tests {
         let mut ids = std::collections::BTreeSet::new();
         for element in all() {
             assert!(ids.insert(element.id), "{}", element.id);
-            assert_eq!(of_kicad(element.device, element.kind), Some(element));
+            // The fields say what they were made from.
+            let fields = element.kicad_fields([], &[]).unwrap();
+            let text = |i: usize| fields[i].1.as_deref().unwrap_or_default();
+            let (read, values) = read_kicad(text(0), text(1), text(2));
+            assert_eq!(read, Some(element));
+            let values = values.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+            assert_eq!(element.complete(values), element.complete([]));
             if let Some(a) = element.altium {
                 assert_eq!(of_altium(a.kind, a.sub_kind), Some(element));
             }
@@ -825,5 +1160,118 @@ mod tests {
         assert_eq!(got[1], ("Amplitude", "2".to_owned()));
         let noise = by_id("voltage-white-noise").unwrap();
         assert!(noise.altium_parameters([]).is_err());
+    }
+
+    fn read(device: &str, kind: &str, text: &str) -> (&'static str, String) {
+        let (element, values) = read_kicad(device, kind, text);
+        let values = values.iter().map(|(k, v)| format!("{k}={v}"));
+        (
+            element.map_or("", |e| e.id),
+            values.collect::<Vec<_>>().join("; "),
+        )
+    }
+
+    #[test]
+    fn start_values_stand_behind_the_value() {
+        for (values, text) in [
+            (&[("c", "1u")][..], "c=1u"),
+            (&[("c", "1u"), ("ic", "5")], "c=\"1u ic=5\""),
+            // ngspice reads this text itself: 10M would be a hundredth, and a space the end of the value.
+            (
+                &[("c", "4n7"), ("Initial voltage", "-2.5 V")],
+                "c=\"4.7e-9 ic=-2.5V\"",
+            ),
+            (&[("c", "100 nF"), ("ic", "{V0}")], "c=\"100nF ic={V0}\""),
+        ] {
+            assert_eq!(params("capacitor", values).unwrap(), text);
+        }
+        let coil = by_id("inductor").unwrap();
+        let others = [("m".to_owned(), "2".to_owned())];
+        let fields = coil.kicad_fields([("l", "1m"), ("ic", "2")], &others);
+        assert_eq!(fields.unwrap()[2].1.as_deref(), Some("l=\"1m ic=2 m=2\""));
+        let text = coil.value_text([("l", "1m"), ("ic", "2")], &[]);
+        assert_eq!(text.as_deref(), Some("1m ic=2"));
+        assert_eq!(by_id("voltage-dc").unwrap().value_text([], &[]), None);
+        assert!(params("capacitor", &[("ic", "soon")]).is_err());
+
+        for text in ["c=\"1u ic=5\"", "c=1u ic=5", "c=1u IC=5", "c=\"1u ic = 5\""] {
+            let wanted = ("capacitor", "c=1u; ic=5".to_owned());
+            assert_eq!(read("C", "", text), wanted, "{text}");
+        }
+        assert_eq!(
+            read("L", "", "l=\"{a = 1} ic=2 m=2\"").1,
+            "l={a = 1}; ic=2; m=2"
+        );
+        assert_eq!(read("C", "", "c=\"100 nF\"").1, "c=100 nF");
+        assert_eq!(read("D", "", "ic=0.6"), ("", "ic=0.6".to_owned()));
+    }
+
+    #[test]
+    fn switches_that_are_formulas() {
+        let once = "r=\"R='time < 2m ? 1G : 10m'\"";
+        assert_eq!(params("timed-switch", &[("time", "2m")]).unwrap(), once);
+        let twice = params(
+            "timed-switch",
+            &[("time", "{T}"), ("back", "3m"), ("before", "4k7")],
+        )
+        .unwrap();
+        assert_eq!(
+            twice,
+            "r=\"R='time < {T} ? 4.7e3 : time < 3m ? 10m : 4.7e3'\"".replace("4.7e3", "4700")
+        );
+        assert_eq!(
+            read("R", "=", &twice),
+            (
+                "timed-switch",
+                "time={T}; back=3m; before=4700; after=10m".to_owned()
+            )
+        );
+        for wrong in [
+            [("time", "2m"), ("back", "1m")],
+            [("time", ""), ("after", "x")],
+        ] {
+            assert!(params("timed-switch", &wrong).is_err(), "{wrong:?}");
+        }
+
+        let relay = params(
+            "current-controlled-switch",
+            &[("source", "U3"), ("thr", "50m")],
+        );
+        let relay = relay.unwrap();
+        assert_eq!(relay, "r=\"R='i(VU3) > 50m ? 10m : 1G'\"");
+        assert_eq!(
+            read("R", "=", &relay),
+            (
+                "current-controlled-switch",
+                "source=VU3; thr=50m; ron=10m; roff=1G".to_owned()
+            )
+        );
+        assert!(params("current-controlled-switch", &[("source", "V 1")]).is_err());
+
+        let state = params("voltage-controlled-switch", &[("ic", "on")]).unwrap();
+        assert!(state.ends_with("roff=1G ic=on"), "{state}");
+        assert!(params("voltage-controlled-switch", &[("ic", "1")]).is_err());
+    }
+
+    #[test]
+    fn a_resistance_can_be_a_formula() {
+        let written = params("resistor-equation", &[("r", "V(a)*1k + 1")]).unwrap();
+        assert_eq!(written, "r=\"R='V(a)*1k + 1'\"");
+        for text in [&written, "r=\"V(a)*1k + 1\"", "r=\"r = 'V(a)*1k + 1'\""] {
+            let wanted = ("resistor-equation", "r=V(a)*1k + 1".to_owned());
+            assert_eq!(read("R", "=", text), wanted, "{text}");
+        }
+        // Like a switch, but none.
+        for formula in [
+            "time < 1m ? V(a) : 1k",
+            "time < 1m ? 1k : time < 2m ? 1 : 2",
+            "i(V1) > 1 ? V(a) : 1",
+            "temper > 1 ? 1 : 2",
+        ] {
+            let text = params("resistor-equation", &[("r", formula)]).unwrap();
+            let wanted = ("resistor-equation", format!("r={formula}"));
+            assert_eq!(read("R", "=", &text), wanted);
+        }
+        assert!(params("resistor-equation", &[("r", "a'b")]).is_err());
     }
 }

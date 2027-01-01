@@ -369,3 +369,98 @@ fn the_worker_ends_with_the_program_that_started_it() {
     // Left alone it would simulate for hours and end with 0.
     assert_eq!(child.wait().unwrap().code(), Some(1));
 }
+
+/// The voltage of net `a` at a time, and the notes of the run.
+fn at(netlist: &str, line: &str, changes: Vec<Change>, time: f64) -> (f64, String) {
+    let job = Job {
+        analyses: analyses(&[line]),
+        variants: vec![changes],
+        ..Job::default()
+    };
+    let all = program().run(&deck(netlist), &job, &|| false).unwrap();
+    let run = &all.runs[0];
+    assert_eq!(run.failure, None, "{netlist}");
+    let notes = run.notes.iter().map(|n| n.message.as_str());
+    (of(run, "V(a)").at(time).unwrap(), notes.collect())
+}
+
+fn start(name: &str, parameter: Option<&str>, value: &str) -> Vec<Change> {
+    vec![Change {
+        name: name.to_owned(),
+        parameter: parameter.map(str::to_owned),
+        value: value.to_owned(),
+    }]
+}
+
+#[test]
+#[ignore = "needs ngspice"]
+fn a_circuit_starts_with_the_values_that_it_is_given() {
+    // 5 V fall to a share of 1/e in 1 ms.
+    let share = (-0.5_f64).exp();
+    let charged = "C1 a 0 1u ic=5\nR1 a 0 1k";
+    let (uic, plain) = (".tran 1u 1m uic", ".tran 1u 1m");
+    let (volts, notes) = at(charged, uic, Vec::new(), 5e-4);
+    assert!(
+        near(volts, 5.0 * share, 1e-3) && notes.is_empty(),
+        "{volts}"
+    );
+    let (volts, notes) = at(charged, plain, Vec::new(), 5e-4);
+    assert!(
+        volts.abs() < 1e-6 && notes.contains("C1"),
+        "{volts} {notes}"
+    );
+    let (volts, _) = at(charged, uic, start("C1", Some("ic"), "2"), 5e-4);
+    assert!(near(volts, 2.0 * share, 1e-3), "{volts}");
+    // The voltage of a net counts in both.
+    for line in [uic, plain] {
+        let empty = "C1 a 0 1u\nR1 a 0 1k\n.ic v(a)=1";
+        let (volts, notes) = at(empty, line, start("V(A)", None, "3"), 5e-4);
+        assert!(
+            near(volts, 3.0 * share, 2e-3) && notes.is_empty(),
+            "{volts}"
+        );
+    }
+    let (volts, _) = at("L1 a 0 1m ic=2\nR1 a 0 1", uic, Vec::new(), 5e-4);
+    assert!(near(volts, -2.0 * share, 1e-3), "{volts}");
+}
+
+#[test]
+#[ignore = "needs ngspice"]
+fn switches_switch() {
+    let load = "V1 b 0 5\nRL b a 1k\n";
+    let line = ".tran 1u 3m";
+    let written = |id: &str, values: &[(&str, &str)]| {
+        let element = spice_run::element::by_id(id).unwrap();
+        let fields = element.kicad_fields(values.iter().copied(), &[]).unwrap();
+        let params = spice_run::element::read_params(fields[2].1.as_deref().unwrap());
+        // As KiCad writes it into the netlist.
+        format!("{load}RSW1 a 0 {}", params[0].1)
+    };
+    let timed = written("timed-switch", &[("time", "1m"), ("back", "2m")]);
+    let relay = written("current-controlled-switch", &[("source", "VM")]);
+    let relay = format!("{relay}\nI1 0 m PWL(0 0 1.4999m 0 1.5m 20m)\nVM m 0 0");
+    let voltage = |state: &str| {
+        // The control is inside of the hysteresis until 2 ms, so that the initial state stays.
+        format!(
+            "{load}S1 a 0 c 0 sw {state}\n.model sw sw vt=2.5 vh=1 ron=10m roff=1g\nVC c 0 PWL(0 2.5 1.9999m 2.5 2m 0)"
+        )
+    };
+    let pspice = format!(
+        "{load}S1 a 0 c 0 sm\n.model sm VSWITCH(Ron=10m Roff=1G Von=3 Voff=2)\nVC c 0 PWL(0 0 0.9999m 0 1m 5)"
+    );
+    for (netlist, expected) in [
+        (timed, [5.0, 0.0, 5.0]),
+        (relay, [5.0, 5.0, 0.0]),
+        (voltage("on"), [0.0, 0.0, 5.0]),
+        (voltage("off"), [5.0, 5.0, 5.0]),
+        (pspice, [5.0, 0.0, 0.0]),
+    ] {
+        for (time, volts) in [0.5e-3, 1.4e-3, 2.5e-3].into_iter().zip(expected) {
+            let (found, _) = at(&netlist, line, Vec::new(), time);
+            assert!(
+                (found - volts).abs() < 1e-3,
+                "{found} at {time} in {netlist}"
+            );
+        }
+    }
+}

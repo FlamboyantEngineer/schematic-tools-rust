@@ -6,6 +6,7 @@ use ecad_model::Diagnostic;
 
 use crate::analysis::{Analysis, Kind, words};
 use crate::study::{Sweep, TEMPERATURE};
+use crate::wave::folded;
 use crate::{Error, codes, element, number};
 
 /// The most files that a netlist can include, over all levels.
@@ -79,10 +80,12 @@ impl Compatibility {
     }
 }
 
-/// Another value for one run: of an element, a parameter of an element, a `.param` of the netlist, or the temperature.
+/// Another value for one run: of an element, a parameter of an element, a `.param` of the netlist, the temperature, or the
+/// voltage that a net starts with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
-    /// The element, such as `R1`, the name of the `.param`, or [`TEMPERATURE`] for that of the circuit in °C.
+    /// The element, such as `R1`, the name of the `.param`, [`TEMPERATURE`] for that of the circuit in °C, or a net such as
+    /// `V(/out)` for its voltage at the start, as an `.ic` line gives it.
     pub name: String,
     /// The parameter of the element, such as `W`, or one of a source by its name in [`element`], such as `ampl`.
     /// `None` for the value of a resistor, capacitor, inductor or source. A number is the DC value of a source, and any
@@ -141,7 +144,131 @@ impl Deck {
             done: HashSet::new(),
         };
         deck.take(netlist, None, folder, &mut reader)?;
+        deck.check_switches()?;
+        deck.check_nets();
         Ok(deck)
+    }
+
+    /// KiCad 11 writes the source that measures the current of a switch without its name, and loses its nets.
+    fn check_switches(&self) -> Result<(), Error> {
+        for line in &self.lines {
+            let mut words = line.split_whitespace();
+            let name = words.next().filter(|n| n.starts_with(['W', 'w']));
+            let source = words.nth(2).filter(|s| s.starts_with("V__"));
+            if let (Some(name), Some(source)) = (name, source)
+                && !self.elements().any(|e| e.eq_ignore_ascii_case(source))
+            {
+                let name = name.get(1..).unwrap_or_default();
+                return Err(Error::Circuit(format!(
+                    "KiCad loses the control pins of {name}, a switch that a current controls: give it the element \
+                     {} and the name of a voltage source in the path of the current",
+                    element::CURRENT_SWITCH
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// ngspice says nothing about start values of nets that are not there.
+    fn check_nets(&mut self) {
+        let lines = outside(&self.lines).filter_map(|i| self.lines.get(i));
+        let lines = lines.filter(|l| matches!(first_word(l).as_str(), ".ic" | ".nodeset"));
+        let mut unknown: Vec<String> = Vec::new();
+        for net in lines.flat_map(|l| start_values(l)).map(|s| s.net) {
+            // `x1.out` is a net inside of a subcircuit.
+            if self.net(net).is_none() && !net.contains('.') && !unknown.iter().any(|u| u == net) {
+                unknown.push(net.to_owned());
+            }
+        }
+        if !unknown.is_empty() {
+            self.note(
+                codes::INITIAL,
+                format!(
+                    "The circuit has no net {}, which an .ic or .nodeset line gives a start value",
+                    unknown.join(", ")
+                ),
+            );
+        }
+    }
+
+    /// The name of a net as the netlist has it. KiCad writes `Net-(C1-Pad1)` as `Net-_C1-Pad1_`.
+    fn net(&self, name: &str) -> Option<&str> {
+        let wanted = folded(name);
+        let lines = outside(&self.lines).filter_map(|i| self.lines.get(i));
+        let lines = lines.filter(|l| l.starts_with(|c: char| c.is_ascii_alphabetic()));
+        lines
+            .flat_map(|l| l.split_whitespace().skip(1))
+            .find(|word| folded(word) == wanted)
+    }
+
+    /// The mode in which ngspice reads the models of this netlist. `VSWITCH` and `ISWITCH` are models of PSpice, which
+    /// ngspice knows in its modes for PSpice only.
+    pub fn compatibility(&self, wanted: Compatibility) -> Compatibility {
+        let has_switches = self.lines.iter().any(|l| {
+            let mut words = l.split(|c: char| c.is_whitespace() || c == '(');
+            let is_model = words
+                .next()
+                .is_some_and(|w| w.eq_ignore_ascii_case(".model"));
+            let kind = words.filter(|w| !w.is_empty()).nth(1).unwrap_or_default();
+            is_model
+                && ["vswitch", "iswitch"]
+                    .iter()
+                    .any(|k| kind.eq_ignore_ascii_case(k))
+        });
+        match wanted {
+            Compatibility::Ngspice | Compatibility::HSpice if has_switches => Compatibility::PSpice,
+            Compatibility::LTspice if has_switches => Compatibility::PSpiceAndLTspice,
+            wanted => wanted,
+        }
+    }
+
+    /// What to know about a run with these changes: start values that it does not use, and another mode for its models.
+    pub(crate) fn advice(
+        &self,
+        analysis: &Analysis,
+        changes: &[Change],
+        wanted: Compatibility,
+    ) -> Vec<Diagnostic> {
+        let mut out = Vec::new();
+        let starts = analysis.arguments().any(|a| a.eq_ignore_ascii_case("uic"));
+        if analysis.kind() == Kind::Transient && !starts {
+            let changed = |name: &str| {
+                let is_start = |c: &&Change| {
+                    c.parameter
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case("ic"))
+                };
+                let mut changes = changes.iter().filter(is_start);
+                changes.any(|c| self.element(&c.name) == Some(name))
+            };
+            let lines = outside(&self.lines).filter_map(|i| self.lines.get(i));
+            let names = lines.filter_map(|line| {
+                let name = line.split_whitespace().next()?;
+                let has_start = name
+                    .starts_with(|c: char| "CLDQMJZ".contains(c.to_ascii_uppercase()))
+                    && (place_of(line, "ic").is_some() || changed(name));
+                has_start.then_some(name)
+            });
+            let names: Vec<&str> = names.collect();
+            if !names.is_empty() {
+                out.push(Diagnostic::warning(
+                    codes::INITIAL,
+                    format!(
+                        "The initial values of {} are not used, for the analysis starts at the operating point. Start it at the \
+                         initial conditions: {analysis} with uic at its end",
+                        names.join(", ")
+                    ),
+                ));
+            }
+        }
+        if self.compatibility(wanted) != wanted {
+            out.push(Diagnostic::warning(
+                codes::SWITCH,
+                "The netlist has switch models of PSpice, so the models were read as those of PSpice. KiCad's own simulator needs \
+                 its PSpice mode for them",
+            ));
+        }
+        out
     }
 
     fn note(&mut self, code: &str, text: impl Into<String>) {
@@ -395,6 +522,9 @@ impl Deck {
         // A number means what it means on a schematic: 10M is ten million.
         let number = number::schematic(value).map(number::written);
         let value = number.as_deref().unwrap_or(value);
+        if let Some(name) = net_of(&change.name) {
+            return self.start_at(lines, name, value, change.parameter.is_some());
+        }
         let parameter = change.parameter.as_deref();
         let Some(at) = self.line_of(&change.name) else {
             if change.name.eq_ignore_ascii_case(TEMPERATURE) && parameter.is_none() {
@@ -428,6 +558,35 @@ impl Deck {
         Ok(())
     }
 
+    /// Has a net start with a voltage.
+    fn start_at(
+        &self,
+        lines: &mut Vec<String>,
+        name: &str,
+        value: &str,
+        has_parameter: bool,
+    ) -> Result<(), Error> {
+        if has_parameter || !is_plain(value) {
+            return Err(Error::Change(format!(
+                "V({name}) is the voltage that a net starts with: give a number"
+            )));
+        }
+        let net = self
+            .net(name)
+            .ok_or_else(|| Error::Change(format!("the netlist has no net {name}")))?;
+        // ngspice takes only one of two values for a net.
+        for line in lines.iter_mut().filter(|l| first_word(l) == ".ic") {
+            let mut all = start_values(line).into_iter();
+            let own = all.find(|s| folded(s.net) == folded(name));
+            if let Some(at) = own.map(|s| s.value) {
+                line.replace_range(at, value);
+                return Ok(());
+            }
+        }
+        lines.push(format!(".ic v({net})={value}"));
+        Ok(())
+    }
+
     /// The line of an element, a `.model` or a `.param` outside of the subcircuits, in this order.
     fn line_of(&self, name: &str) -> Option<usize> {
         let words = |i: usize| self.lines.get(i).map(|l| l.split_whitespace());
@@ -454,6 +613,14 @@ impl Deck {
 
     /// The text of a value as the netlist has it, by the names of a [`Change`]. `None` when it has no such value.
     pub fn value(&self, name: &str, parameter: Option<&str>) -> Option<&str> {
+        if let Some(net) = net_of(name) {
+            let mut lines = self.lines.iter().filter(|l| first_word(l) == ".ic");
+            return lines.find_map(|line| {
+                let mut all = start_values(line).into_iter();
+                let own = all.find(|s| folded(s.net) == folded(net))?;
+                line.get(own.value)
+            });
+        }
         let Some(line) = self.line_of(name).and_then(|i| self.lines.get(i)) else {
             let is_temperature = name.eq_ignore_ascii_case(TEMPERATURE) && parameter.is_none();
             let line = self.lines.iter().find(|l| first_word(l) == ".temp");
@@ -467,6 +634,54 @@ impl Deck {
             _ => None,
         }
     }
+}
+
+/// The net in `V(/out)`. `None` for anything else, a difference of two nets among them.
+pub fn net_of(name: &str) -> Option<&str> {
+    let inner = name.trim().strip_prefix(['V', 'v'])?.trim_start();
+    let inner = inner.strip_prefix('(')?.strip_suffix(')')?.trim();
+    (!inner.is_empty() && !inner.contains([',', '='])).then_some(inner)
+}
+
+/// A start value in an `.ic` or `.nodeset` line, as [`start_values`] finds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartValue<'l> {
+    /// The net.
+    pub net: &'l str,
+    /// The place of all of `V(/out)=3` in the line.
+    pub whole: std::ops::Range<usize>,
+    /// The place of the voltage.
+    pub value: std::ops::Range<usize>,
+}
+
+/// The start values of an `.ic` or `.nodeset` line.
+///
+/// ```
+/// let line = ".ic V(/out)=3 v(/in) = {Vin}";
+/// let all = spice_run::deck::start_values(line);
+/// assert_eq!((all[0].net, &line[all[0].value.clone()]), ("/out", "3"));
+/// assert_eq!(&line[all[1].whole.clone()], "v(/in) = {Vin}");
+/// ```
+pub fn start_values(line: &str) -> Vec<StartValue<'_>> {
+    let mut out = Vec::new();
+    for (equals, _) in line.match_indices('=') {
+        let before = line.get(..equals).unwrap_or_default().trim_end();
+        let net = before.strip_suffix(')').and_then(|before| {
+            let open = before.to_ascii_lowercase().rfind("v(")?;
+            Some((open, before.get(open + 2..)?.trim()))
+        });
+        let rest = line.get(equals + 1..).unwrap_or_default();
+        let start = equals + 1 + (rest.len() - rest.trim_start().len());
+        if let (Some((open, net)), Some(value)) = (net, words(rest).next()) {
+            let end = start + value.len();
+            out.push(StartValue {
+                net,
+                whole: open..end,
+                value: start..end,
+            });
+        }
+    }
+    out
 }
 
 /// The places of the lines that are outside of subcircuits.
@@ -963,6 +1178,86 @@ R9 a b 1
         ] {
             assert!(matches!(run(c.clone()), Err(Error::Change(_))), "{c:?}");
         }
+    }
+
+    #[test]
+    fn nets_start_with_a_voltage() {
+        let netlist = "V1 /in 0 1\nR1 /in Net-_C1-Pad1_ 1k\nC1 Net-_C1-Pad1_ 0 1u ic=5\n.ic V(/in)=1 v( net-_c1-pad1_ ) = {a + b}";
+        let deck = deck(netlist).unwrap();
+        assert_eq!(deck.notes, []);
+        assert_eq!(deck.value("V(Net-(C1-Pad1))", None), Some("{a + b}"));
+        let run = |c: Change| deck.text(&".op".parse().unwrap(), &[c], Probes::default());
+        for (c, line) in [
+            (
+                change("v(Net-(C1-Pad1))", None, "3"),
+                ".ic V(/in)=1 v( net-_c1-pad1_ ) = 3\n",
+            ),
+            (change("V(/IN)", None, "4k7"), ".ic V(/in)=4700 v("),
+            (change("V(0)", None, "1"), "+ b}\n.ic v(0)=1\n"),
+            (change("C1", Some("ic"), "2"), " 1u ic=2\n"),
+        ] {
+            let text = run(c).unwrap();
+            assert!(text.contains(line), "{line} in {text}");
+        }
+        for c in [
+            change("V(/out)", None, "1"),
+            change("V(/in)", None, "SIN(0 1 1k)"),
+            change("V(/in)", Some("ic"), "1"),
+            change("V(/in,0)", None, "1"),
+        ] {
+            assert!(matches!(run(c.clone()), Err(Error::Change(_))), "{c:?}");
+        }
+        let missing = Deck::read("R1 a 0 1\n.nodeset v(b)=1 v(x1.b)=2", "", &mut |_| None).unwrap();
+        assert!(
+            missing.notes[0].message.contains("no net b,"),
+            "{:?}",
+            missing.notes
+        );
+    }
+
+    #[test]
+    fn start_values_that_are_not_used_are_told() {
+        let deck = deck("C1 a 0 1u ic=5\nL1 a 0 1m\nS1 a 0 a 0 sw on\nXU1 a amp ic=1").unwrap();
+        let said = |line: &str, changes: &[Change]| {
+            let all = deck.advice(&line.parse().unwrap(), changes, Compatibility::Ngspice);
+            all.iter().map(|n| n.message.clone()).collect::<String>()
+        };
+        assert!(said(".tran 1u 1m", &[]).contains("values of C1 are not used"));
+        let coil = change("l1", Some("IC"), "1");
+        assert!(said(".tran 1u 1m", &[coil]).contains("values of C1, L1 are"));
+        assert_eq!(said(".tran 1u 1m uic", &[]), "");
+        assert_eq!(said(".ac dec 2 10 1k", &[]), "");
+    }
+
+    #[test]
+    fn switches_of_pspice_need_its_mode() {
+        let pspice =
+            deck("S1 a 0 b 0 sm\n.model sm VSWITCH(Ron=1 Roff=1Meg Von=2 Voff=1)").unwrap();
+        for (wanted, taken) in [
+            (Compatibility::Ngspice, Compatibility::PSpice),
+            (Compatibility::LTspice, Compatibility::PSpiceAndLTspice),
+            (Compatibility::PSpice, Compatibility::PSpice),
+        ] {
+            assert_eq!(pspice.compatibility(wanted), taken);
+            let advice = pspice.advice(&".op".parse().unwrap(), &[], wanted);
+            assert_eq!(advice.len(), usize::from(wanted != taken));
+        }
+        let own = deck("S1 a 0 b 0 sm\n.model sm SW(vt=1)").unwrap();
+        let wanted = Compatibility::Ngspice;
+        assert_eq!(own.compatibility(wanted), wanted);
+    }
+
+    #[test]
+    fn a_current_switch_of_kicad_without_its_nets_is_refused() {
+        let broken = ".model __S1 CSW\n/S1_1 /S1_2 0\nWS1 /S1_3 /S1_4 V__S1 __S1 1";
+        let Err(Error::Circuit(why)) = deck(broken) else {
+            panic!("it was taken");
+        };
+        assert!(
+            why.contains("pins of S1,") && why.contains("current-controlled-switch"),
+            "{why}"
+        );
+        assert!(deck("V__S1 a b 0\nWS1 c d V__S1 __S1\n.model __S1 CSW").is_ok());
     }
 
     #[test]
