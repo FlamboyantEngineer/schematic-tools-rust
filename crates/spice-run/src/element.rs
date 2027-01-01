@@ -627,11 +627,18 @@ pub fn read_kicad(
             let switch = read_timed(formula).map(|v| (TIMED_SWITCH, v));
             let switch =
                 switch.or_else(|| read_current_switch(formula).map(|v| (CURRENT_SWITCH, v)));
-            if let Some((id, values)) = switch {
+            // A separate parameter called "back", for instance, must not change the formula.
+            let others = params.iter().filter(|(key, _)| !is_main(key));
+            if let Some((id, values)) = switch
+                && let Some(inferred) = by_id(id)
+                && others
+                    .clone()
+                    .all(|(key, _)| inferred.parameter(key).is_none())
+            {
                 let values = values
                     .into_iter()
                     .map(|(k, v)| (k.to_owned(), v.to_owned()));
-                return (by_id(id), values.collect());
+                return (Some(inferred), values.chain(others.cloned()).collect());
             }
             let all = params.iter().map(|(key, value)| {
                 let value = if is_main(key) { formula } else { value };
@@ -1251,6 +1258,26 @@ mod tests {
         let state = params("voltage-controlled-switch", &[("ic", "on")]).unwrap();
         assert!(state.ends_with("roff=1G ic=on"), "{state}");
         assert!(params("voltage-controlled-switch", &[("ic", "1")]).is_err());
+    }
+
+    #[test]
+    fn switches_keep_other_parameters_of_the_resistor() {
+        for (formula, extra, id) in [
+            ("time < 1m ? 1G : 10m", "temp=40", TIMED_SWITCH),
+            ("i(V1) > 50m ? 10m : 1G", "temp=40", CURRENT_SWITCH),
+            ("time < 1m ? 1G : 10m", "BACK=2m", "resistor-equation"),
+        ] {
+            let text = format!("r=\"R='{formula}'\" {extra}");
+            let (element, values) = read_kicad("R", "=", &text);
+            let element = element.unwrap();
+            assert_eq!(element.id, id);
+            let (known, others): (Vec<_>, Vec<_>) = values
+                .into_iter()
+                .partition(|(key, _)| element.parameter(key).is_some());
+            let pairs = known.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+            let fields = element.kicad_fields(pairs, &others).unwrap();
+            assert_eq!(fields[2].1.as_deref(), Some(text.as_str()));
+        }
     }
 
     #[test]
