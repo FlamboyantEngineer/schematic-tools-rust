@@ -370,6 +370,68 @@ fn the_worker_ends_with_the_program_that_started_it() {
     assert_eq!(child.wait().unwrap().code(), Some(1));
 }
 
+#[test]
+#[ignore = "needs ngspice"]
+fn a_failure_says_what_ngspice_said_of_it() {
+    let job = Job {
+        analyses: analyses(&[".op"]),
+        ..Job::default()
+    };
+    for engine in [program(), library()] {
+        let text = "V2 a 0 1\nR1 a 0 R='i(V9) > 1 ? 1 : 2'";
+        let all = engine.run(&deck(text), &job, &|| false).unwrap();
+        let why = all.runs[0].failure.as_ref().unwrap();
+        assert!(why.contains("unknown controlling source"), "{why}");
+        assert!(!why.contains("done"), "{why}");
+    }
+}
+
+#[test]
+#[ignore = "needs ngspice"]
+fn settings_that_ngspice_does_not_take_are_told() {
+    let run = |line: &str| {
+        let job = Job {
+            analyses: analyses(&[line]),
+            ..Job::default()
+        };
+        program().run(&deck(FILTER), &job, &|| false)
+    };
+    let all = run(".ac dec 0 10 1k").unwrap();
+    let notes: Vec<_> = all.runs[0].notes.iter().map(|n| n.code.as_str()).collect();
+    assert_eq!(notes, [spice_run::codes::DEFAULTS]);
+    for line in [
+        ".ac dec 20 10 10M",
+        ".noise v(/out) V1 dec 10 10 10M",
+        ".disto dec 10 10 10M",
+    ] {
+        let why = run(line).unwrap_err().to_string();
+        assert!(why.contains("Meg"), "{why}");
+    }
+}
+
+#[test]
+#[ignore = "needs ngspice"]
+fn changes_reach_the_parts_that_they_name() {
+    let change = |name: &str, value: &str| Change {
+        name: name.into(),
+        parameter: None,
+        value: value.into(),
+    };
+    let last = |text: &str, line: &str, changes: Vec<Change>| at(text, line, changes, 1e-2).0;
+    let divider = ".temp 50\nV1 in 0 10\nR1 in a 1k\nR2 a 0 1k";
+    let line = ".tran 100u 10m";
+    let warm = vec![change("TEMP", "25"), change("R1", "3k")];
+    assert!(near(last(divider, line, warm), 2.5, 1e-4));
+    // A switch that is swept is a resistor, and one that is off has both of its resistances off.
+    let switch = "V1 in 0 5\nR1 in a 1k\nR9 a 0 R='time < 5m ? 1G : 1k'";
+    let swept = last(switch, line, vec![change("R9", "3k")]);
+    assert!(near(swept, 3.75, 1e-4), "{swept}");
+    let of = deck(switch);
+    let spread = spice_run::study::Spread::of(&of, "R9", None, "10%".parse().unwrap()).unwrap();
+    let off = last(switch, line, vec![change("R9", &spread.at(1.0))]);
+    assert!(near(off, 5.0 * 1.1 / 2.1, 1e-4), "{off}");
+}
+
 /// The voltage of net `a` at a time, and the notes of the run.
 fn at(netlist: &str, line: &str, changes: Vec<Change>, time: f64) -> (f64, String) {
     let job = Job {

@@ -10,7 +10,7 @@ Everything here was checked with ngspice 42, as a program and as a library, and 
 
 KiCad brings ngspice along as a shared library (`ngspice.dll`, `libngspice.so.0`, `libngspice.0.dylib`), not as a
 program, and its API cannot run a simulation. `Engine::Library` therefore starts a worker program that loads the library,
-and `Engine::Program` starts `ngspice -b`. Both run in a folder of their own that is deleted afterwards. The caller can
+and `Engine::Program` starts `ngspice -b -o`, whose log has the errors at the run that they belong to. Both run in a folder of their own that is deleted afterwards. The caller can
 stop a run, and every run has a time limit. A crash of ngspice ends the worker and nothing else: the analyses behind the
 one that crashed get another process. The worker ends when its standard input is closed, which happens when the host
 program ends in any way (`ngspice_host::end_with_host`). `ngspice -b` has no such end.
@@ -45,8 +45,12 @@ each source with an `AC` value gets it as its tone.
 
 Each analysis is a run of its own, so that one that fails does not take the others with it. Each variant changes values
 of elements (`C1` to `1n`), parameters of elements (`M1`, `W`), of sources (`V1`, `ampl`) or of a `.model` (`DX`, `IS`),
-a `.param`, the temperature (`TEMP`), or the voltage that a net starts with (`V(/out)`). A number in a change is read as on a schematic: `10M` is ten million, which SPICE
+a `.param`, the temperature (`TEMP`), which takes the place of a `.temp` line, or the voltage that a net starts with (`V(/out)`). A number in a change is read as on a schematic: `10M` is ten million, which SPICE
 reads as a hundredth, and `4k7` is 4700. Numbers of the netlist itself are those of SPICE.
+The value of `R9 a b R='time < 5m ? 1G : 10m'` is the whole formula. `Deck::is_behavioral` tells such values.
+
+Frequencies that fall, as in `.ac dec 20 10 10M`, are refused before the start: ngspice runs another range then, gives nothing
+or crashes. Other settings that it does not take give a note, `spice.run.defaults`.
 
 The currents into all pins are `i(r1)` and `i(q1:c)`, the powers `r1:power`. `.probe alli` gives the first; the powers
 are asked for element by element, since ngspice 42 ignores `.probe allp`.
@@ -59,7 +63,8 @@ harmonic or product, and `.noise` the density and the sums. The axis rises in ev
 ## Tolerances
 
 `study` plans runs with values that are off. A `Tolerance` is a share (`5%`, `+80%/-20%`), a distance (`±0.5p`) or a range
-(`-40 to 85`, for the temperature). `Spread` puts it on a value of the netlist, and a plan places each value between its
+(`-40 to 85`, for the temperature). `5` alone is refused, for it could be a share or a distance. So is a tolerance that makes
+a resistor, capacitor or inductor zero or less. `Spread` puts it on a value of the netlist, and a plan places each value between its
 lowest (-1) and its highest (1). The first circuit of every plan is the one as drawn.
 
 - `monte_carlo`: random places. `Normal` is a bell with three standard deviations at the ends, cut there. `Uniform` has
@@ -109,7 +114,7 @@ A net with the same name inside a subcircuit keeps its own initial voltage. A ne
 | Element | In KiCad | Notes |
 | --- | --- | --- |
 | `voltage-controlled-switch` | `SW`, `V` | The initial state (`ic=on`) counts while the control is inside of the hysteresis. |
-| `current-controlled-switch` | `R`, `=` with `R='i(V1) > 10m ? 10m : 1G'` | It names the voltage source that measures the current and has no hysteresis. |
+| `current-controlled-switch` | `R`, `=` with `R='i(V1) > 10m ? 10m : 1G'` | It names the voltage source that measures the current, which has no default, and has no hysteresis. |
 | `timed-switch` | `R`, `=` with `R='time < 1m ? 1G : 10m'` | It can change back at a second time. |
 
 KiCad 11.0.0-rc1 has a switch that a current controls (`SW`, `I`), but its netlist lacks the name of the measuring source and the

@@ -363,7 +363,7 @@ impl Tolerance {
 impl FromStr for Tolerance {
     type Err = Error;
 
-    /// Reads `5%`, `±5 %`, `+80%/-20%`, `±0.5pF` and `-40 to 85`.
+    /// Reads `5%`, `±5 %`, `+80%/-20%`, `±0.5pF` and `-40 to 85`. A number alone is none: `5` could be a share or a distance.
     fn from_str(text: &str) -> Result<Self, Error> {
         let fail = || {
             wrong(format!(
@@ -407,8 +407,10 @@ impl FromStr for Tolerance {
                 }
                 (-a.min(b), a.max(b))
             } else {
+                // `5` can be a share or a distance, and nobody means five farad.
+                let is_bare = clean.parse::<f64>().is_ok();
                 let both = size(clean.trim_start_matches('±'))?;
-                if both < 0.0 {
+                if both < 0.0 || is_bare {
                     return Err(fail());
                 }
                 (both, both)
@@ -460,7 +462,8 @@ impl Spread {
     /// The tolerance on a value of the netlist, by the names of a [`Change`].
     ///
     /// # Errors
-    /// [`Error::Change`] when the netlist has no such value, or the tolerance needs a number and it is an expression.
+    /// [`Error::Change`] when the netlist has no such value, the tolerance needs a number and it is an expression, or a
+    /// resistor, capacitor or inductor would be zero or less.
     pub fn of(
         deck: &Deck,
         name: &str,
@@ -481,6 +484,17 @@ impl Spread {
                 )));
             }
         };
+        // The value itself, and not one of its parameters.
+        let element = deck.element(name).unwrap_or_default();
+        let is_value =
+            parameter.is_none_or(|p| element.get(..1).is_some_and(|l| l.eq_ignore_ascii_case(p)));
+        let is_size = is_value && element.starts_with(['R', 'r', 'C', 'c', 'L', 'l']);
+        let middle = number.unwrap_or(1.0);
+        if is_size && (middle > 0.0 && ends.0 <= 0.0 || middle == 0.0 && ends.0 < 0.0) {
+            return Err(wrong(format!(
+                "{what} is {nominal}, and {tolerance} would make it zero or less"
+            )));
+        }
         if number == Some(0.0) && matches!(tolerance, Tolerance::Share { .. }) {
             return Err(wrong(format!(
                 "{what} is 0, of which a share is 0: name the parameter that is off"
@@ -794,7 +808,7 @@ mod tests {
                 "{read}"
             );
         }
-        for text in ["", "J", "-5%", "5%/6%", "x%", "85 to -40"] {
+        for text in ["", "J", "5", "0.5", "-5%", "5%/6%", "x%", "85 to -40"] {
             assert!(
                 matches!(text.parse::<Tolerance>(), Err(Error::Change(_))),
                 "{text}"
@@ -809,7 +823,7 @@ mod tests {
     #[test]
     fn a_spread_writes_values_between_its_ends() {
         let deck = deck(
-            "R1 a b 10k tc1=1m\nR2 a b {R}\nV1 a 0 DC 0 SIN( 0 5 1k ) AC 1\nQ1 a b c M\n.param R=5\n",
+            "R1 a b 10k tc1=1m\nR2 a b {R}\nV1 a 0 DC 0 SIN( 0 5 1k ) AC 1\nQ1 a b c M\n.param R=5\nC1 a b 100n\nR0 a b 0\n",
         );
         let of = |name: &str, parameter: Option<&str>, t: &str| {
             Spread::of(&deck, name, parameter, t.parse().unwrap())
@@ -821,12 +835,18 @@ mod tests {
         );
         assert_eq!(of("R2", None, "10%").unwrap().at(1.0), "{(R)*1.1}");
         assert_eq!(of("V1", Some("ampl"), "10%").unwrap().at(-1.0), "4.5");
+        // A negative value is meant, and so is a link of up to 0.1 Ω.
+        assert_eq!(of("V1", Some("ampl"), "±10m").unwrap().at(1.0), "5.01");
+        assert_eq!(of("R0", None, "0 to 0.1").unwrap().at(1.0), "0.1");
         assert_eq!(of("TEMP", None, "-40 to 85").unwrap().at(-1.0), "-40");
         for (name, parameter, t) in [
             ("R2", None, "±1"),
             ("V1", None, "1%"),
             ("Q1", None, "1%"),
             ("R9", None, "1%"),
+            ("C1", None, "±5"),
+            ("C1", Some("c"), "100%"),
+            ("R2", None, "+1%/-100%"),
         ] {
             assert!(of(name, parameter, t).is_err(), "{name}");
         }
