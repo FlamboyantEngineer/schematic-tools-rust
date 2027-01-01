@@ -130,13 +130,18 @@ fn digits(text: &str) -> usize {
 /// assert_eq!(spice_run::number::show(0.0125, "V"), "12.5 mV");
 /// assert_eq!(spice_run::number::show(1e7, "Hz"), "10 MHz");
 /// assert_eq!(spice_run::number::show(0.0, "A"), "0 A");
+/// assert_eq!(spice_run::number::show(-1e-27, "A"), "0 A");
 /// ```
 pub fn show(value: f64, unit: &str) -> String {
     const PREFIXES: [&str; 11] = ["f", "p", "n", "µ", "m", "", "k", "M", "G", "T", "P"];
     if !value.is_finite() {
         return "not a number".to_owned();
     }
-    if value == 0.0 || matches!(unit, "dB" | "°" | "%") {
+    // Nothing that is measured is this small: it is what a calculation leaves of zero.
+    if value.abs() < 1e-21 {
+        return format!("0 {unit}").trim_end().to_owned();
+    }
+    if matches!(unit, "dB" | "°" | "%") {
         return format!("{} {unit}", short(value)).trim_end().to_owned();
     }
     // A value that rounds up to 1000 takes the next prefix.

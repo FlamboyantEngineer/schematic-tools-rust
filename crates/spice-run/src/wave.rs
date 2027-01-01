@@ -721,6 +721,8 @@ fn signal_text(text: &str) -> Option<(&str, &str)> {
 /// The unit of a signal by its kind.
 pub fn unit_of(signal: &Signal) -> &'static str {
     match signal.kind.as_str() {
+        "voltage-density" => "V/√Hz",
+        "current-density" => "A/√Hz",
         "voltage" => "V",
         "current" => "A",
         "power" => "W",

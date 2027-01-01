@@ -78,6 +78,14 @@ fn tidy(plot: &mut Plot) {
             kind.clone_into(&mut signal.kind);
         }
     }
+    if name.starts_with("transfer function") {
+        // ngspice calls all three of them voltages.
+        for signal in &mut plot.signals {
+            let is_resistance = signal.name.contains("_impedance");
+            let kind = if is_resistance { "impedance" } else { "gain" };
+            kind.clone_into(&mut signal.kind);
+        }
+    }
     if name.starts_with("sp analysis") {
         for signal in &mut plot.signals {
             let kind = match signal.name.get(..4) {
@@ -284,6 +292,14 @@ mod tests {
     use super::*;
 
     const HEAD: &str = "Title: t\nDate: today\nPlotname: Transient Analysis\nFlags: real\nNo. Variables: 2\nNo. Points: 2\nVariables:\n\t0\ttime\ttime\n\t1\tv(out)\tvoltage\n";
+
+    #[test]
+    fn a_transfer_function_has_a_gain_and_two_resistances() {
+        let text = "Title: t\nDate: today\nPlotname: Transfer Function\nFlags: real\nNo. Variables: 3\nNo. Points: 1\nVariables:\n\t0\tv(Transfer_function)\tvoltage\n\t1\tv(v1#Input_impedance)\tvoltage\n\t2\tv(output_impedance_at_V(out))\tvoltage\nValues:\n0\t0.5\n\t2000\n\t500\n";
+        let plots = read(text.as_bytes()).unwrap();
+        let units = plots[0].signals.iter().map(crate::wave::unit_of);
+        assert_eq!(units.collect::<Vec<_>>(), ["", "Ω", "Ω"]);
+    }
 
     #[test]
     fn a_binary_file_and_a_text_file_give_the_same() {

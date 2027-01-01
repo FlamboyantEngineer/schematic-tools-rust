@@ -84,7 +84,8 @@ total harmonic distortion. `envelope` has the lowest and the highest of several 
 parameters of a `SIM` model). KiCad writes the parameters of a source in order and leaves out those that are missing, which
 moves the others to a wrong place: `y1=0 y2=5 per=1m` becomes `PULSE( 0 5 1m )`, a delay of 1 ms. `Element::complete`
 fills the gaps. A DC or sine voltage source takes `portnum` and `z0`, which `.sp` needs. KiCad writes them at a wrong place
-for a pulse, so the table has them only for those two. Every default of the table was exported by KiCad 11 and gave the SPICE line that it should.
+for a pulse, so the table has them only for those two. ngspice 42 crashes
+with fewer than two ports, which is refused before it starts. Every default of the table was exported by KiCad 11 and gave the SPICE line that it should.
 
 The names in Altium's models come from its documentation and published libraries. They were not tried in Altium
 Designer.

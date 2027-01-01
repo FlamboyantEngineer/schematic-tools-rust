@@ -131,6 +131,15 @@ impl Engine {
                 "nothing says what to simulate: give an analysis such as .tran 1u 10m, or write one on the schematic".to_owned(),
             ));
         }
+        let has_network = analyses.iter().any(|a| a.kind() == Kind::SParameters);
+        if has_network && deck.ports() < 2 {
+            // ngspice 42 crashes with one.
+            return Err(Error::Analysis(format!(
+                "S-parameters need two or more voltage sources that are RF ports, numbered from 1, and the circuit has {}: a port with \
+                 nothing but a resistor at it will do for a circuit with one",
+                deck.ports()
+            )));
+        }
         if job.variants.len() > MOST_VARIANTS {
             return Err(Error::Change(format!(
                 "there are more than {MOST_VARIANTS} variants"

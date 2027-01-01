@@ -342,6 +342,16 @@ impl Deck {
         Ok(out)
     }
 
+    /// How many sources are ports for S-parameters.
+    pub(crate) fn ports(&self) -> usize {
+        let lines = outside(&self.lines).filter_map(|i| self.lines.get(i));
+        let is_port = |line: &&String| {
+            let mut words = line.split(|c: char| c.is_whitespace() || c == '=');
+            is_source(line) && words.any(|w| w.eq_ignore_ascii_case("portnum"))
+        };
+        lines.filter(is_port).count()
+    }
+
     /// Distortion needs to know which sources have its tones, which schematics have no word for. Without any the small signals
     /// of `.ac` are the first tone.
     fn give_tones(&self, lines: &mut [String]) {
@@ -775,6 +785,12 @@ R9 a b 1
         assert!(!text(plain, ".ac dec 2 10 1k").contains("distof1"));
         let own = "V1 a 0 AC 1 distof1 2\nV2 b 0 AC 1";
         assert!(text(own, ".disto dec 2 10 1k").contains("AC 1\n"));
+    }
+
+    #[test]
+    fn the_ports_of_a_circuit_are_counted() {
+        let netlist = "V1 a 0 DC 0 AC 1 portnum 1 z0 50\nV2 b 0 DC 0 PORTNUM=2\nV3 c 0 1\nR1 a b 1\n.subckt s x\nV9 x 0 0 portnum 3\n.ends";
+        assert_eq!(deck(netlist).unwrap().ports(), 2);
     }
 
     fn change(name: &str, parameter: Option<&str>, value: &str) -> Change {
