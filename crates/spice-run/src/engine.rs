@@ -3,22 +3,31 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ecad_model::Diagnostic;
 
 use crate::analysis::{Analysis, Kind};
 use crate::deck::{Change, Compatibility, Deck, Probes};
-use crate::{Error, Results, Run, codes, raw};
+use crate::wave::{Wave, axis};
+use crate::{Error, Results, Run, codes, number, raw};
 
 /// The file with the commands, in the folder that the worker is started in. See [`Engine::Library`].
 pub const SCRIPT: &str = "commands.txt";
 /// How often a run is looked at.
 const LOOK: Duration = Duration::from_millis(20);
 /// The most variants of one job.
-const MOST_VARIANTS: usize = 200;
-/// The largest result file that is read.
+pub const MOST_VARIANTS: usize = 2000;
+/// How many variants one process runs. Starting ngspice takes longer than many a circuit.
+const BATCH: usize = 8;
+/// The most processes at the same time.
+const MOST_WORKERS: usize = 8;
+/// The most that the result files of one process may have together.
 const LARGEST: u64 = 1 << 29;
+/// The most numbers that are kept of all results, 1 GB.
+const MOST_NUMBERS: usize = 1 << 27;
 /// How much of what ngspice says is kept.
 const SAID: u64 = 4 << 20;
 /// Stands in the output before each analysis.
@@ -52,6 +61,9 @@ pub struct Job {
     pub compatibility: Compatibility,
     /// What to measure beside the voltages.
     pub probes: Probes,
+    /// The signals and expressions to keep of every variant but the first, as [`Wave::of`] takes them. Empty for all. Many
+    /// variants of a long run need much memory otherwise.
+    pub signals: Vec<String>,
     /// How long all of it may take.
     pub limit: Duration,
 }
@@ -63,6 +75,7 @@ impl Default for Job {
             variants: Vec::new(),
             compatibility: Compatibility::default(),
             probes: Probes::default(),
+            signals: Vec::new(),
             limit: Duration::from_secs(120),
         }
     }
@@ -95,6 +108,19 @@ impl Engine {
     /// When nothing could be run: [`Error::Engine`], [`Error::Analysis`] without an analysis, [`Error::Change`] for a
     /// change that does not fit, [`Error::TimedOut`] and [`Error::Stopped`].
     pub fn run(&self, deck: &Deck, job: &Job, stop: &dyn Fn() -> bool) -> Result<Results, Error> {
+        self.watched(deck, job, &|_| stop())
+    }
+
+    /// As [`Self::run`], where `watch` also hears how many variants are done.
+    ///
+    /// # Errors
+    /// As [`Self::run`].
+    pub fn watched(
+        &self,
+        deck: &Deck,
+        job: &Job,
+        watch: &dyn Fn(usize) -> bool,
+    ) -> Result<Results, Error> {
         let analyses = if job.analyses.is_empty() {
             &deck.analyses
         } else {
@@ -104,6 +130,15 @@ impl Engine {
             return Err(Error::Analysis(
                 "nothing says what to simulate: give an analysis such as .tran 1u 10m, or write one on the schematic".to_owned(),
             ));
+        }
+        let has_network = analyses.iter().any(|a| a.kind() == Kind::SParameters);
+        if has_network && deck.ports() < 2 {
+            // ngspice 42 crashes with one.
+            return Err(Error::Analysis(format!(
+                "S-parameters need two or more voltage sources that are RF ports, numbered from 1, and the circuit has {}: a port with \
+                 nothing but a resistor at it will do for a circuit with one",
+                deck.ports()
+            )));
         }
         if job.variants.len() > MOST_VARIANTS {
             return Err(Error::Change(format!(
@@ -116,6 +151,81 @@ impl Engine {
         } else {
             &job.variants
         };
+        // A change that does not fit ends it before anything is started.
+        if let Some(analysis) = analyses.first() {
+            for changes in variants {
+                deck.text(analysis, changes, Probes::default())?;
+            }
+        }
+        let batches: Vec<(usize, &[Vec<Change>])> = variants
+            .chunks(BATCH)
+            .enumerate()
+            .map(|(i, batch)| (i * BATCH, batch))
+            .collect();
+        let workers = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let workers = workers.min(MOST_WORKERS).min(batches.len());
+        let shared = Shared {
+            next: AtomicUsize::new(0),
+            done: AtomicUsize::new(0),
+            running: AtomicUsize::new(workers),
+            numbers: AtomicUsize::new(0),
+            halt: AtomicBool::new(false),
+            found: Mutex::new(Vec::new()),
+        };
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    while !shared.halt.load(Ordering::Relaxed)
+                        && let Some((first, batch)) =
+                            batches.get(shared.next.fetch_add(1, Ordering::Relaxed))
+                    {
+                        let left = job.limit.saturating_sub(start.elapsed());
+                        let runs = self.batch(deck, job, analyses, (*first, batch), left, &shared);
+                        // The others would work for nothing.
+                        shared.halt.fetch_or(runs.is_err(), Ordering::Relaxed);
+                        shared.done.fetch_add(batch.len(), Ordering::Relaxed);
+                        let mut found = shared.found.lock().unwrap_or_else(PoisonError::into_inner);
+                        found.push((*first, runs));
+                    }
+                    shared.running.fetch_sub(1, Ordering::Relaxed);
+                });
+            }
+            while shared.running.load(Ordering::Relaxed) > 0 {
+                if watch(shared.done.load(Ordering::Relaxed)) {
+                    shared.halt.store(true, Ordering::Relaxed);
+                }
+                std::thread::sleep(LOOK);
+            }
+        });
+        let mut found = shared
+            .found
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        // The reason comes before those that were stopped for it.
+        found.sort_by_key(|(first, runs)| {
+            (!runs.is_err(), matches!(runs, Err(Error::Stopped)), *first)
+        });
+        let mut results = Results::default();
+        for (_, runs) in found {
+            results.runs.extend(runs?);
+        }
+        if results.runs.len() < variants.len() * analyses.len() {
+            return Err(Error::Stopped);
+        }
+        Ok(results)
+    }
+
+    /// Runs some variants in one process.
+    fn batch(
+        &self,
+        deck: &Deck,
+        job: &Job,
+        analyses: &[Analysis],
+        (first, variants): (usize, &[Vec<Change>]),
+        limit: Duration,
+        shared: &Shared,
+    ) -> Result<Vec<Run>, Error> {
         let folder = tempfile::Builder::new().prefix("spice-run-").tempdir();
         let folder =
             folder.map_err(|e| Error::Engine(format!("no folder for the simulation: {e}")))?;
@@ -125,12 +235,13 @@ impl Engine {
                 .map_err(|e| Error::Engine(format!("{name}: {e}")))
         };
 
-        let mut script = vec!["set appendwrite".to_owned()];
-        script.extend(
+        let mut head = vec!["set appendwrite".to_owned()];
+        head.extend(
             job.compatibility
                 .behavior()
                 .map(|b| format!("set ngbehavior={b}")),
         );
+        let mut scripts = Vec::new();
         let mut runs = Vec::new();
         for (variant, changes) in variants.iter().enumerate() {
             for analysis in analyses {
@@ -139,36 +250,60 @@ impl Engine {
                     &format!("{i}.cir"),
                     &deck.text(analysis, changes, job.probes)?,
                 )?;
+                let mut script = Vec::new();
                 script.extend([
                     format!("echo {MARK} {i}"),
                     format!("source {i}.cir"),
                     "run".into(),
                     format!("write {i}.raw"),
                 ]);
-                if analysis.kind() == Kind::Noise {
-                    // The density over frequency is in the plot before the sums.
+                for _ in 1..plots_of(analysis) {
                     script.extend(["setplot previous".into(), format!("write {i}.raw")]);
                 }
                 script.extend(["destroy all".into(), "remcirc".into()]);
-                runs.push((variant, analysis));
+                scripts.push(script);
+                runs.push((first + variant, analysis));
             }
         }
-        let mut command = self.command(&script, write)?;
-        command.current_dir(place);
-        let said = finish(&mut command, place, job.limit, stop)?;
-
-        let mut results = Results::default();
-        for (i, (variant, analysis)) in runs.into_iter().enumerate() {
-            let said = part(&said, i);
-            results.runs.push(result(
-                &place.join(format!("{i}.raw")),
-                variant,
-                analysis,
-                said,
-            ));
+        let stop = || shared.halt.load(Ordering::Relaxed);
+        let start = Instant::now();
+        let mut said = String::new();
+        let mut next = 0;
+        // Some analyses crash ngspice. Those behind the one that did get another process.
+        while next < scripts.len() {
+            let now = head.iter().chain(scripts.iter().skip(next).flatten());
+            let now: Vec<String> = now.cloned().collect();
+            let mut command = self.command(&now, write)?;
+            command.current_dir(place);
+            let left = limit.saturating_sub(start.elapsed());
+            let more = finish(&mut command, place, left, &stop).map_err(|e| match e {
+                Error::TimedOut(_) => Error::TimedOut(job.limit),
+                e => e,
+            })?;
+            let reached = (next..scripts.len())
+                .rev()
+                .find(|i| more.contains(&mark(*i)));
+            next = reached.map_or(scripts.len(), |i| i + 1);
+            said.push_str(&more);
         }
-        // ngspice itself failed when nothing came of any run, which its output alone does not tell.
-        Ok(results)
+
+        let runs = runs.into_iter().enumerate().map(|(i, (variant, analysis))| {
+            let mut run = result(&place.join(format!("{i}.raw")), variant, analysis, part(&said, i));
+            if variant > 0 && !job.signals.is_empty() {
+                for plot in &mut run.plots {
+                    keep(plot, &job.signals);
+                }
+            }
+            let numbers = run.plots.iter().flat_map(|p| &p.signals);
+            let numbers = numbers.map(|s| s.real.len() + s.imaginary.len()).sum();
+            if shared.numbers.fetch_add(numbers, Ordering::Relaxed) + numbers > MOST_NUMBERS {
+                return Err(Error::Results(
+                    "the results are too large: simulate a shorter time, take longer steps or run fewer variants".to_owned(),
+                ));
+            }
+            Ok(run)
+        });
+        runs.collect()
     }
 
     fn command(
@@ -202,6 +337,49 @@ impl Engine {
     }
 }
 
+/// What the threads of a run share.
+struct Shared {
+    /// The next batch.
+    next: AtomicUsize,
+    /// How many variants are done.
+    done: AtomicUsize,
+    /// How many threads still work.
+    running: AtomicUsize,
+    /// How many numbers the results have so far.
+    numbers: AtomicUsize,
+    halt: AtomicBool,
+    /// The results of each batch, with the place of its first variant.
+    found: Mutex<Vec<(usize, Batch)>>,
+}
+
+/// The runs of one process.
+type Batch = Result<Vec<Run>, Error>;
+
+/// How many plots ngspice makes of an analysis. It writes the last one only, unless it is asked for the others.
+fn plots_of(analysis: &Analysis) -> usize {
+    match analysis.kind() {
+        // Two tones give three products.
+        Kind::Distortion if analysis.arguments().count() > 4 => 3,
+        // Two harmonics, or the density over frequency and behind it the sums.
+        Kind::Distortion | Kind::Noise => 2,
+        _ => 1,
+    }
+}
+
+/// Takes the signals away that none of the expressions needs.
+fn keep(plot: &mut raw::Plot, signals: &[String]) {
+    // Sums and single values are few.
+    let Some(axis) = axis(plot).map(|a| a.name.clone()) else {
+        return;
+    };
+    let mut names: Vec<String> = vec![axis];
+    for signal in signals {
+        let needed = Wave::needs(plot, signal).unwrap_or_default();
+        names.extend(needed.into_iter().map(str::to_owned));
+    }
+    plot.signals.retain(|s| names.contains(&s.name));
+}
+
 /// Runs the command to its end and returns what it said.
 fn finish(
     command: &mut Command,
@@ -214,7 +392,8 @@ fn finish(
     // A file takes any amount of output while nobody reads it.
     let out = std::fs::File::create(&log).map_err(failed)?;
     command
-        .stdin(Stdio::null())
+        // The worker ends when this pipe is closed, as it is when the host program ends in any way.
+        .stdin(Stdio::piped())
         .stderr(Stdio::from(out.try_clone().map_err(failed)?))
         .stdout(Stdio::from(out));
     #[cfg(windows)]
@@ -235,18 +414,34 @@ fn finish(
         if start.elapsed() > limit {
             return Err(Error::TimedOut(limit));
         }
+        if size_of(place) > LARGEST {
+            return Err(Error::Results(format!(
+                "the results have more than {} MB: simulate a shorter time, take longer steps or run fewer variants",
+                LARGEST >> 20
+            )));
+        }
         std::thread::sleep(LOOK);
     };
     let mut said = Vec::new();
     let file = std::fs::File::open(&log).map_err(failed)?;
     file.take(SAID).read_to_end(&mut said).map_err(failed)?;
-    let said = String::from_utf8_lossy(&said).into_owned();
+    // A program on Windows ends its lines with two characters.
+    let said = String::from_utf8_lossy(&said).replace("\r\n", "\n");
     if !said.contains(MARK) {
         let last = said.lines().rfind(|l| !l.trim().is_empty());
         let last = last.map_or_else(|| status.to_string(), |l| l.trim().to_owned());
         return Err(Error::Engine(format!("ngspice did not start: {last}")));
     }
     Ok(said)
+}
+
+/// The size of the files in a folder.
+fn size_of(folder: &Path) -> u64 {
+    let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    files
+        .filter_map(|f| f.metadata().ok())
+        .map(|m| m.len())
+        .sum()
 }
 
 /// A program that does not outlive this value.
@@ -260,9 +455,13 @@ impl Drop for Ending {
     }
 }
 
+/// The line in the output before run `i`.
+fn mark(i: usize) -> String {
+    format!("{MARK} {i}\n")
+}
+
 /// What ngspice said about run `i`.
 fn part(said: &str, i: usize) -> &str {
-    let mark = |i: usize| format!("{MARK} {i}\n");
     let Some((_, after)) = said.split_once(&mark(i)) else {
         return "";
     };
@@ -277,12 +476,7 @@ fn result(file: &Path, variant: usize, analysis: &Analysis, said: &str) -> Run {
         ..Run::default()
     };
     let size = std::fs::metadata(file).map_or(0, |m| m.len());
-    let read = if size > LARGEST {
-        Err(Error::Results(format!(
-            "the results have {} MB: simulate a shorter time or take longer steps",
-            size >> 20
-        )))
-    } else if size == 0 {
+    let read = if size == 0 {
         Err(Error::Failed(reason(said)))
     } else {
         std::fs::read(file)
@@ -297,6 +491,17 @@ fn result(file: &Path, variant: usize, analysis: &Analysis, said: &str) -> Run {
             plots.reverse();
             if plots.is_empty() {
                 run.failure = Some(Error::Failed(reason(said)).to_string());
+            }
+            if analysis.kind() == Kind::DcSweep {
+                let second = second_source(analysis);
+                let name = |i: usize| {
+                    second
+                        .as_ref()
+                        .map_or_else(String::new, |(source, start, step)| {
+                            format!("{source}={}", number::written(start + step * i as f64))
+                        })
+                };
+                plots = plots.into_iter().flat_map(|p| p.passes(name)).collect();
             }
             run.plots = plots;
         }
@@ -314,12 +519,23 @@ fn result(file: &Path, variant: usize, analysis: &Analysis, said: &str) -> Run {
     run
 }
 
+/// The second source of a sweep with its first value and its step.
+fn second_source(analysis: &Analysis) -> Option<(String, f64, f64)> {
+    let mut words = analysis.arguments().skip(4);
+    let source = words.next()?.to_owned();
+    let start = number::parse(words.next()?)?;
+    let stop = number::parse(words.next()?)?;
+    let step = number::parse(words.next()?)?;
+    Some((source, start, step.abs() * (stop - start).signum()))
+}
+
 /// The lines that tell what went wrong, at most eight.
 fn reason(said: &str) -> String {
     let lines: Vec<&str> = said
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty())
+        // Said of every parameter that a model does not have, without harm.
+        .filter(|l| !l.is_empty() && !l.starts_with("GET ERROR"))
         .collect();
     let tells = |l: &str| {
         let l = l.to_ascii_lowercase();

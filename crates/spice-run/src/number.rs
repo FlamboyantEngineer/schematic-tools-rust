@@ -43,6 +43,66 @@ pub fn parse(text: &str) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
+/// Reads a number as it is written on a schematic. KiCad turns it into the one of SPICE in the same way: `M` is mega
+/// and `m` milli, a prefix can stand for the decimal point, and a space may be in front of the unit.
+///
+/// ```
+/// use spice_run::number::schematic;
+///
+/// assert_eq!((schematic("10M"), schematic("10m")), (Some(1e7), Some(0.01)));
+/// assert_eq!((schematic("4k7"), schematic("2R2")), (Some(4700.0), Some(2.2)));
+/// assert_eq!((schematic("2 mH"), schematic("1,5k")), (Some(0.002), Some(1500.0)));
+/// assert_eq!(schematic("BC547"), None);
+/// ```
+pub fn schematic(text: &str) -> Option<f64> {
+    let mut text = text.trim().to_owned();
+    if let Some((whole, part)) = text.split_once(',')
+        && !whole.is_empty()
+        && part.starts_with(|c: char| c.is_ascii_digit())
+    {
+        text = format!("{whole}.{part}");
+    }
+    let (number, rest) = text.split_at(digits(&text));
+    let rest = rest.trim_start();
+    let mut letters = rest.chars();
+    let prefix = letters.next();
+    let behind = letters.as_str();
+    let upper = rest.to_uppercase();
+    let is_mega = prefix == Some('M') && !upper.starts_with("MEG") && !upper.starts_with("MIL");
+    let prefix = match prefix {
+        _ if is_mega => "Meg".to_owned(),
+        // The letter of ohms is no prefix.
+        Some('R' | 'r') => String::new(),
+        Some(c) if behind.starts_with(|c: char| c.is_ascii_digit()) => c.to_string(),
+        _ => return parse(&format!("{number}{rest}")),
+    };
+    let fraction = behind
+        .get(..digits(behind))
+        .filter(|f| f.chars().all(|c| c.is_ascii_digit()))?;
+    let unit = behind.get(fraction.len()..)?;
+    if fraction.is_empty() {
+        return parse(&format!("{number}{prefix}{unit}"));
+    }
+    (!number.contains(['.', 'e', 'E']))
+        .then(|| parse(&format!("{number}.{fraction}{prefix}{unit}")))?
+}
+
+/// A number as a netlist takes it, with up to twelve digits.
+///
+/// ```
+/// assert_eq!(spice_run::number::written(4700.0), "4700");
+/// assert_eq!(spice_run::number::written(1e-9), "1e-9");
+/// ```
+pub fn written(value: f64) -> String {
+    let short = format!("{value:.11e}").parse::<f64>().unwrap_or(value);
+    let size = short.abs();
+    if size == 0.0 || (1e-3..1e6).contains(&size) {
+        format!("{}", short + 0.0)
+    } else {
+        format!("{short:e}")
+    }
+}
+
 /// How many bytes at the start are a plain number, with an exponent when digits follow the `e`.
 fn digits(text: &str) -> usize {
     let bytes = text.as_bytes();
@@ -70,13 +130,18 @@ fn digits(text: &str) -> usize {
 /// assert_eq!(spice_run::number::show(0.0125, "V"), "12.5 mV");
 /// assert_eq!(spice_run::number::show(1e7, "Hz"), "10 MHz");
 /// assert_eq!(spice_run::number::show(0.0, "A"), "0 A");
+/// assert_eq!(spice_run::number::show(-1e-27, "A"), "0 A");
 /// ```
 pub fn show(value: f64, unit: &str) -> String {
     const PREFIXES: [&str; 11] = ["f", "p", "n", "µ", "m", "", "k", "M", "G", "T", "P"];
     if !value.is_finite() {
         return "not a number".to_owned();
     }
-    if value == 0.0 || matches!(unit, "dB" | "°" | "%") {
+    // Nothing that is measured is this small: it is what a calculation leaves of zero.
+    if value.abs() < 1e-21 {
+        return format!("0 {unit}").trim_end().to_owned();
+    }
+    if matches!(unit, "dB" | "°" | "%") {
         return format!("{} {unit}", short(value)).trim_end().to_owned();
     }
     // A value that rounds up to 1000 takes the next prefix.

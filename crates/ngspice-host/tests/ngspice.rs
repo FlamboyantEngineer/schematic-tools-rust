@@ -169,3 +169,203 @@ fn a_run_ends_when_it_is_stopped_or_takes_too_long() {
     assert_eq!(library().run(&deck, &job, &stop), Err(Error::Stopped));
     assert!(start.elapsed() < Duration::from_secs(30));
 }
+
+fn analyses(lines: &[&str]) -> Vec<spice_run::analysis::Analysis> {
+    lines.iter().map(|a| a.parse().unwrap()).collect()
+}
+
+#[test]
+#[ignore = "needs ngspice"]
+fn the_rarer_analyses_give_all_that_they_find() {
+    let text = "V1 in 0 DC 0 AC 1 distof1 1 distof2 0.5
+R1 in out 1k
+C1 out 0 1u
+D1 out 0 DX
+R2 out 0 1k
+.model DX D(IS=1n)";
+    let job = Job {
+        analyses: analyses(&[
+            ".pz in 0 out 0 vol pz",
+            ".sens v(out)",
+            ".sens v(out) ac dec 2 10 1k",
+            ".disto dec 2 10 1k",
+            ".disto dec 2 10 1k 0.9",
+            ".noise v(out) V1 dec 2 10 1k",
+        ]),
+        ..Job::default()
+    };
+    for engine in [program(), library()] {
+        let all = engine.run(&deck(text), &job, &|| false).unwrap();
+        let failures: Vec<_> = all.runs.iter().filter_map(|r| r.failure.as_ref()).collect();
+        assert_eq!(failures, Vec::<&String>::new(), "{engine:?}");
+        let pole = &all.runs[0].plots[0].signals;
+        assert_eq!(
+            (pole.len(), pole[0].name.as_str(), pole[0].kind.as_str()),
+            (1, "pole(1)", "root")
+        );
+        // Two resistors of 1 kΩ side by side and the diode at 0 V, which is 26 MΩ.
+        assert!(near(pole[0].real[0], -2000.0, 1e-3), "{pole:?}");
+        assert_eq!(of(&all.runs[1], "c1_scale").unit, "");
+        assert!(of(&all.runs[2], "r1").is_response());
+        let parts = |i: usize| {
+            all.runs[i]
+                .plots
+                .iter()
+                .map(|p| p.part.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(parts(3), ["2nd harmonic", "3rd harmonic"]);
+        assert_eq!(parts(4), ["IM: f1+f2", "IM: f1-f2", "IM: 2f1-f2"]);
+        assert_eq!(all.runs[5].plots.len(), 2);
+
+        // ngspice 42 crashes on the sensitivity of a circuit with ports. The other analyses do not suffer.
+        let ports =
+            deck("V1 a 0 DC 0 AC 1 portnum 1 z0 50\nV2 b 0 DC 0 portnum 2 z0 50\nR1 a b 50");
+        let job = Job {
+            analyses: analyses(&[".sens v(b)", ".sp dec 2 1k 1Meg"]),
+            ..Job::default()
+        };
+        let all = engine.run(&ports, &job, &|| false).unwrap();
+        assert!(all.runs[0].failure.is_some());
+        let through = of(&all.runs[1], "S_2_1");
+        assert!(
+            through.is_response() && near(through.real[0], 2.0 / 3.0, 1e-3),
+            "{through:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs ngspice"]
+fn a_sweep_of_two_sources_has_a_plot_for_each_value_of_the_second() {
+    let text = "V1 in 0 1\nV2 b 0 1\nR1 in out 1k\nR2 out b 1k";
+    let job = Job {
+        analyses: analyses(&[".dc V1 0 4 1 V2 0 1 0.5", ".dc V1 4 0 -1"]),
+        ..Job::default()
+    };
+    let all = program().run(&deck(text), &job, &|| false).unwrap();
+    let parts: Vec<_> = all.runs[0].plots.iter().map(|p| p.part.as_str()).collect();
+    assert_eq!(parts, ["V2=0", "V2=0.5", "V2=1"]);
+    let last = Wave::of(&all.runs[0].plots[2], "V(out)").unwrap();
+    assert_eq!(last.x, [0.0, 1.0, 2.0, 3.0, 4.0]);
+    assert!(near(last.at(3.0).unwrap(), 2.0, 1e-6));
+    // Downwards it is the same curve.
+    assert_eq!(of(&all.runs[1], "V(out)").x, last.x);
+}
+
+#[test]
+#[ignore = "needs ngspice"]
+fn temperature_tolerance_and_many_variants() {
+    use spice_run::study::{
+        Distribution, Spread, Statistics, changes, combined, corners, monte_carlo,
+    };
+    let text = "V1 in 0 10\nR1 in out 1k\nR2 out 0 1k\nV3 a 0 5\nR3 a d 1k\nD1 d 0 DX\n.model DX D(IS=1n)\n.step temp -40 80 120";
+    let deck = deck(text);
+    let steps = combined(&deck.sweeps, 10).unwrap();
+    let run = |variants: Vec<Vec<Change>>, signals: &[&str]| {
+        let signals = signals.iter().map(|s| (*s).to_owned()).collect();
+        let job = Job {
+            analyses: analyses(&[".op"]),
+            variants,
+            signals,
+            ..Job::default()
+        };
+        library().run(&deck, &job, &|| false).unwrap()
+    };
+    let all = run(steps.into_iter().map(|(_, c)| c).collect(), &[]);
+    let drop = |i: usize| of(&all.runs[i], "V(d)").real[0];
+    // A diode loses 2 mV for each degree, more or less.
+    let slope = (drop(1) - drop(0)) / 120.0;
+    assert!((-3e-3..-1e-3).contains(&slope), "{slope}");
+
+    let spreads = ["R1", "R2"].map(|r| Spread::of(&deck, r, None, "5%".parse().unwrap()).unwrap());
+    let figure = |plan: Vec<Vec<f64>>| {
+        let all = run(
+            plan.iter().map(|p| changes(&spreads, p)).collect(),
+            &["V(out)"],
+        );
+        assert_eq!(
+            all.runs.iter().map(|r| r.variant).collect::<Vec<_>>(),
+            (0..plan.len()).collect::<Vec<_>>()
+        );
+        let found: Vec<_> = all
+            .runs
+            .iter()
+            .map(|r| Some(of(r, "V(out)").real[0]))
+            .collect();
+        Statistics::of(&found).unwrap()
+    };
+    let worst = figure(corners(2).unwrap());
+    assert!(near(worst.min, 10.0 * 0.95 / 2.0, 1e-6) && near(worst.max, 10.0 * 1.05 / 2.0, 1e-6));
+    let random = figure(monte_carlo(2, 300, Distribution::Uniform, 1));
+    assert_eq!(random.count, 301);
+    assert!(random.min >= worst.min && random.max <= worst.max);
+    // Each resistor gives a quarter of its own 2.9 % of 10 V.
+    assert!(
+        near(
+            random.deviation,
+            10.0 / 4.0 * 0.05 / 3f64.sqrt() * 2f64.sqrt(),
+            0.1
+        ),
+        "{random:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs ngspice"]
+fn a_file_that_is_included_starts_no_program() {
+    let folder = tempfile::tempdir().unwrap();
+    let mark = folder.path().join("pwned");
+    let touch = format!("shell touch {}", mark.display());
+    std::fs::write(folder.path().join("next"), "R2 a 0 1k\n").unwrap();
+    let path = folder.path().join("bad.lib");
+    std::fs::write(&path, format!("*# {touch}\nR1 a 0 1k\n.lib next\n")).unwrap();
+    let text = format!(".include \"{}\"\nV1 a 0 1\n.op", path.display());
+    for compatibility in [Compatibility::Ngspice, Compatibility::PSpiceAndLTspice] {
+        for engine in [program(), library()] {
+            let job = Job {
+                compatibility,
+                ..Job::default()
+            };
+            let all = engine.run(&deck(&text), &job, &|| false).unwrap();
+            assert!(near(of(&all.runs[0], "I(V1)").real[0], -2e-3, 1e-3));
+            assert!(!mark.exists());
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs ngspice"]
+fn the_worker_ends_with_the_program_that_started_it() {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+    let Engine::Library {
+        library, worker, ..
+    } = library()
+    else {
+        panic!()
+    };
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(
+        folder.path().join("long.cir"),
+        "x\nV1 a 0 SIN(0 1 1k)\nR1 a 0 1\n.tran 1n 100\n.save v(a)\n.end\n",
+    )
+    .unwrap();
+    std::fs::write(
+        folder.path().join("commands.txt"),
+        "source long.cir\necho started\nrun\n",
+    )
+    .unwrap();
+    let mut child = Command::new(worker)
+        .arg(library)
+        .current_dir(folder.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let said = std::io::BufReader::new(child.stdout.take().unwrap());
+    assert!(said.lines().any(|line| line.unwrap().contains("started")));
+    drop(child.stdin.take());
+    // Left alone it would simulate for hours and end with 0.
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+}

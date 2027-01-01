@@ -63,6 +63,23 @@ extern "C" fn leave(status: c_int, _: bool, _: bool, _: c_int, _: *mut c_void) -
     std::process::exit(status)
 }
 
+/// Ends this process as soon as the one that started it is gone, which closes the standard input. A simulation can take
+/// hours and would go on for nobody. `spice_run::engine` starts its worker with a pipe as the standard input.
+///
+/// # Errors
+/// A text when no thread can be started.
+pub fn end_with_host() -> Result<(), String> {
+    let watch = || {
+        // Nothing is ever written, so this returns at the end only.
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        leave(1, true, true, 0, std::ptr::null_mut());
+    };
+    let started = std::thread::Builder::new()
+        .name("host".to_owned())
+        .spawn(watch);
+    started.map(drop).map_err(|e| e.to_string())
+}
+
 /// Loads `library` and runs each line of `commands` in it. What ngspice says goes to the standard output.
 ///
 /// # Errors

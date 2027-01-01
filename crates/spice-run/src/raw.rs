@@ -12,6 +12,10 @@ const LIMIT: usize = 64_000_000;
 pub struct Plot {
     /// What it is, such as `Transient Analysis`.
     pub name: String,
+    /// Which one of several it is: `V2=0.5` for each value of the second source of a sweep, or `2nd harmonic`. Empty for
+    /// the only one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub part: String,
     /// The signals. The first one is what the others are drawn over, such as `time`, unless there is one point only.
     pub signals: Vec<Signal>,
 }
@@ -40,10 +44,120 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Plot>, Error> {
     while !rest.trim_ascii_start().is_empty() {
         plots.push(plot(&mut rest)?);
     }
+    for plot in &mut plots {
+        tidy(plot);
+    }
     if plots.is_empty() {
         return Err(bad("the result file is empty"));
     }
     Ok(plots)
+}
+
+/// Gives the signals of some analyses the names and kinds that they should have.
+fn tidy(plot: &mut Plot) {
+    let name = plot.name.to_ascii_lowercase();
+    if name.contains("pole-zero") {
+        // Writing the results adds one more, which has no meaning.
+        plot.signals.retain(|s| s.name != "v(all)");
+    }
+    if name.contains("sensitivity") || name.contains("pole-zero") {
+        for signal in plot.signals.iter_mut().filter(|s| s.kind == "voltage") {
+            let inner = signal
+                .name
+                .strip_prefix("v(")
+                .and_then(|n| n.strip_suffix(')'));
+            if let Some(inner) = inner {
+                signal.name = inner.to_owned();
+            }
+            // Volts for each unit of the value, or 1/s.
+            let kind = if name.contains("sensitivity") {
+                "sensitivity"
+            } else {
+                "root"
+            };
+            kind.clone_into(&mut signal.kind);
+        }
+    }
+    if name.starts_with("transfer function") {
+        // ngspice calls all three of them voltages.
+        for signal in &mut plot.signals {
+            let is_resistance = signal.name.contains("_impedance");
+            let kind = if is_resistance { "impedance" } else { "gain" };
+            kind.clone_into(&mut signal.kind);
+        }
+    }
+    if name.starts_with("sp analysis") {
+        for signal in &mut plot.signals {
+            let kind = match signal.name.get(..4) {
+                Some("v(s_") => "s-parameter",
+                Some("v(y_") => "admittance",
+                Some("v(z_") => "impedance",
+                _ => continue,
+            };
+            // ngspice calls them S_2_1, and writes them as if they were nodes.
+            signal.name = signal
+                .name
+                .trim_start_matches("v(")
+                .trim_end_matches(')')
+                .to_uppercase();
+            kind.clone_into(&mut signal.kind);
+        }
+    }
+    if name.starts_with("distortion") {
+        plot.part = plot
+            .name
+            .split_once('-')
+            .map_or("", |(_, part)| part.trim())
+            .to_owned();
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Plot {
+    /// One plot for each pass of a sweep whose axis starts again, as it does for every value of a second source. `names`
+    /// gives the name of a pass by its place. The axis rises in all of them, also when the sweep went down.
+    pub(crate) fn passes(self, names: impl Fn(usize) -> String) -> Vec<Self> {
+        let Some(axis) = self.signals.first() else {
+            return vec![self];
+        };
+        let direction = axis
+            .real
+            .first()
+            .zip(axis.real.get(1))
+            .map_or(1.0, |(a, b)| b - a);
+        let backs = axis.real.array_windows::<2>().enumerate();
+        let backs = backs.filter(|(_, [a, b])| (b - a) * direction < 0.0);
+        let mut starts: Vec<usize> = backs.map(|(i, _)| i + 1).collect();
+        starts.insert(0, 0);
+        let ends = starts.iter().skip(1).copied().chain([axis.real.len()]);
+        let is_one = starts.len() == 1;
+        let cut = |all: &[f64], start: usize, end: usize| {
+            let mut own = all.get(start..end).unwrap_or_default().to_vec();
+            if direction < 0.0 {
+                own.reverse();
+            }
+            own
+        };
+        let all = starts
+            .iter()
+            .zip(ends)
+            .enumerate()
+            .map(|(i, (start, end))| Self {
+                name: self.name.clone(),
+                part: if is_one { String::new() } else { names(i) },
+                signals: self
+                    .signals
+                    .iter()
+                    .map(|s| Signal {
+                        name: s.name.clone(),
+                        kind: s.kind.clone(),
+                        real: cut(&s.real, *start, end),
+                        imaginary: cut(&s.imaginary, *start, end),
+                    })
+                    .collect(),
+            });
+        all.collect()
+    }
 }
 
 fn bad(why: impl Into<String>) -> Error {
@@ -178,6 +292,14 @@ mod tests {
     use super::*;
 
     const HEAD: &str = "Title: t\nDate: today\nPlotname: Transient Analysis\nFlags: real\nNo. Variables: 2\nNo. Points: 2\nVariables:\n\t0\ttime\ttime\n\t1\tv(out)\tvoltage\n";
+
+    #[test]
+    fn a_transfer_function_has_a_gain_and_two_resistances() {
+        let text = "Title: t\nDate: today\nPlotname: Transfer Function\nFlags: real\nNo. Variables: 3\nNo. Points: 1\nVariables:\n\t0\tv(Transfer_function)\tvoltage\n\t1\tv(v1#Input_impedance)\tvoltage\n\t2\tv(output_impedance_at_V(out))\tvoltage\nValues:\n0\t0.5\n\t2000\n\t500\n";
+        let plots = read(text.as_bytes()).unwrap();
+        let units = plots[0].signals.iter().map(crate::wave::unit_of);
+        assert_eq!(units.collect::<Vec<_>>(), ["", "Ω", "Ω"]);
+    }
 
     #[test]
     fn a_binary_file_and_a_text_file_give_the_same() {
