@@ -151,7 +151,8 @@ impl Deck {
 
     /// KiCad 11 writes the source that measures the current of a switch without its name, and loses its nets.
     fn check_switches(&self) -> Result<(), Error> {
-        for line in &self.lines {
+        // A switch inside a model can use a local source that elements() cannot see.
+        for line in outside(&self.lines).filter_map(|i| self.lines.get(i)) {
             let mut words = line.split_whitespace();
             let name = words.next().filter(|n| n.starts_with(['W', 'w']));
             let source = words.nth(2).filter(|s| s.starts_with("V__"));
@@ -223,6 +224,7 @@ impl Deck {
     }
 
     /// What to know about a run with these changes: start values that it does not use, and another mode for its models.
+    #[cfg(any(test, not(target_family = "wasm")))]
     pub(crate) fn advice(
         &self,
         analysis: &Analysis,
@@ -470,6 +472,7 @@ impl Deck {
     }
 
     /// How many sources are ports for S-parameters.
+    #[cfg(any(test, not(target_family = "wasm")))]
     pub(crate) fn ports(&self) -> usize {
         let lines = outside(&self.lines).filter_map(|i| self.lines.get(i));
         let is_port = |line: &&String| {
@@ -528,16 +531,15 @@ impl Deck {
         let parameter = change.parameter.as_deref();
         let Some(at) = self.line_of(&change.name) else {
             if change.name.eq_ignore_ascii_case(TEMPERATURE) && parameter.is_none() {
-                // Each line keeps its place, by which the other changes find theirs.
-                let text = format!(".temp {value}");
-                let mut is_there = false;
-                for line in lines.iter_mut().filter(|l| first_word(l) == ".temp") {
-                    line.clone_from(&text);
-                    is_there = true;
+                // Later changes use the original line numbers. Removing a .temp
+                // before a component would make them edit the next component.
+                let places: Vec<_> = outside(lines)
+                    .filter(|&i| first_word(&lines[i]) == ".temp")
+                    .collect();
+                for i in places {
+                    lines[i].clear();
                 }
-                if !is_there {
-                    lines.push(text);
-                }
+                lines.push(format!(".temp {value}"));
                 return Ok(());
             }
             return Err(fail(format!(
@@ -583,15 +585,11 @@ impl Deck {
             .net(name)
             .ok_or_else(|| Error::Change(format!("the netlist has no net {name}")))?;
         // ngspice takes only one of two values for a net.
-        for line in lines.iter_mut().filter(|l| first_word(l) == ".ic") {
-            let mut all = start_values(line).into_iter();
-            let own = all.find(|s| folded(s.net) == folded(name));
-            if let Some(at) = own.map(|s| s.value) {
-                line.replace_range(at, value);
-                return Ok(());
-            }
+        if let Some((i, at)) = initial_voltage(lines, name) {
+            lines[i].replace_range(at, value);
+        } else {
+            lines.push(format!(".ic v({net})={value}"));
         }
-        lines.push(format!(".ic v({net})={value}"));
         Ok(())
     }
 
@@ -642,18 +640,16 @@ impl Deck {
     /// The text of a value as the netlist has it, by the names of a [`Change`]. `None` when it has no such value.
     pub fn value(&self, name: &str, parameter: Option<&str>) -> Option<&str> {
         if let Some(net) = net_of(name) {
-            let mut lines = self.lines.iter().filter(|l| first_word(l) == ".ic");
-            return lines.find_map(|line| {
-                let mut all = start_values(line).into_iter();
-                let own = all.find(|s| folded(s.net) == folded(net))?;
-                line.get(own.value)
-            });
+            let (i, at) = initial_voltage(&self.lines, net)?;
+            return self.lines.get(i)?.get(at);
         }
         let Some(line) = self.line_of(name).and_then(|i| self.lines.get(i)) else {
             let is_temperature = name.eq_ignore_ascii_case(TEMPERATURE) && parameter.is_none();
-            let line = self.lines.iter().find(|l| first_word(l) == ".temp");
             return is_temperature.then(|| {
-                line.and_then(|l| l.split_whitespace().nth(1))
+                let mut lines = outside(&self.lines).filter_map(|i| self.lines.get(i));
+                lines
+                    .find(|l| first_word(l) == ".temp")
+                    .and_then(|l| l.split_whitespace().nth(1))
                     .unwrap_or("27")
             });
         };
@@ -662,6 +658,19 @@ impl Deck {
             _ => None,
         }
     }
+}
+
+/// The line and value of a top-level initial condition. A model can have
+/// an unrelated local net with exactly the same name.
+fn initial_voltage(lines: &[String], name: &str) -> Option<(usize, std::ops::Range<usize>)> {
+    let wanted = folded(name);
+    outside(lines).find_map(|i| {
+        let line = lines.get(i).filter(|l| first_word(l) == ".ic")?;
+        let own = start_values(line)
+            .into_iter()
+            .find(|s| folded(s.net) == wanted)?;
+        Some((i, own.value))
+    })
 }
 
 /// The net in `V(/out)`. `None` for anything else, a difference of two nets among them.
@@ -1288,6 +1297,34 @@ R9 a b 1
     }
 
     #[test]
+    fn changes_keep_local_nets_and_the_order_of_components() {
+        let model = ".subckt cell a\nR2 a out 2k\n.ic V(out)=8\n.ends";
+        let top = format!("{model}\n.temp 27\nC1 out 0 1u\nR1 out 0 1k");
+        for extra in ["", "\n.ic V(out)=2"] {
+            let circuit = deck(&format!("{top}{extra}")).unwrap();
+            let expected = (!extra.is_empty()).then_some("2");
+            assert_eq!(circuit.value("V(out)", None), expected);
+            let changes = [
+                change("TEMP", None, "85"),
+                change("C1", Some("ic"), "3"),
+                change("V(out)", None, "4"),
+            ];
+            let analysis = ".tran 1u 1m uic".parse().unwrap();
+            let text = circuit
+                .text(&analysis, &changes, Probes::default())
+                .unwrap();
+            assert!(text.contains(model), "{text}");
+            assert!(text.contains("C1 out 0 1u ic=3\nR1 out 0 1k\n"), "{text}");
+            assert!(
+                text.to_ascii_lowercase().contains(".ic v(out)=4\n"),
+                "{text}"
+            );
+            assert_eq!(text.matches(".temp ").count(), 1);
+            assert!(text.contains(".temp 85\n"));
+        }
+    }
+
+    #[test]
     fn start_values_that_are_not_used_are_told() {
         let deck = deck("C1 a 0 1u ic=5\nL1 a 0 1m\nS1 a 0 a 0 sw on\nXU1 a amp ic=1").unwrap();
         let said = |line: &str, changes: &[Change]| {
@@ -1330,6 +1367,15 @@ R9 a b 1
             "{why}"
         );
         assert!(deck("V__S1 a b 0\nWS1 c d V__S1 __S1\n.model __S1 CSW").is_ok());
+    }
+
+    #[test]
+    fn a_switch_in_a_subcircuit_has_its_own_measuring_source() {
+        let model = ".subckt cell a b c d\nV__S1 a b 0\nWS1 c d V__S1 sw\n.model sw CSW\n.ends";
+        let circuit = format!("{model}\nX1 in out load 0 cell");
+        assert!(deck(&circuit).is_ok());
+        let missing = format!("{circuit}\nWS1 a b V__S1 sw\n.model sw CSW");
+        assert!(matches!(deck(&missing), Err(Error::Circuit(_))));
     }
 
     #[test]
