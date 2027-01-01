@@ -528,8 +528,16 @@ impl Deck {
         let parameter = change.parameter.as_deref();
         let Some(at) = self.line_of(&change.name) else {
             if change.name.eq_ignore_ascii_case(TEMPERATURE) && parameter.is_none() {
-                lines.retain(|l| first_word(l) != ".temp");
-                lines.push(format!(".temp {value}"));
+                // Each line keeps its place, by which the other changes find theirs.
+                let text = format!(".temp {value}");
+                let mut is_there = false;
+                for line in lines.iter_mut().filter(|l| first_word(l) == ".temp") {
+                    line.clone_from(&text);
+                    is_there = true;
+                }
+                if !is_there {
+                    lines.push(text);
+                }
                 return Ok(());
             }
             return Err(fail(format!(
@@ -608,6 +616,26 @@ impl Deck {
                     .filter(|l| first_word(l).starts_with(".param"));
                 line.is_some_and(|l| place_of(l, name).is_some())
             })
+        })
+    }
+
+    /// Whether the value of an element depends on the voltages, currents or time of the circuit, as that of a switch which is
+    /// written as the formula of a resistor.
+    pub fn is_behavioral(&self, name: &str) -> bool {
+        let Some(value) = self.value(name, None) else {
+            return false;
+        };
+        let value = value.to_ascii_lowercase();
+        let mut from = 0;
+        let mut names = value.split_inclusive(|c: char| !c.is_alphanumeric() && c != '_');
+        names.any(|part| {
+            from += part.len();
+            let name = part.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_');
+            let is_call = part.ends_with('(')
+                || value
+                    .get(from..)
+                    .is_some_and(|rest| rest.trim_start().starts_with('('));
+            matches!(name, "time" | "temper" | "hertz") || is_call && matches!(name, "v" | "i")
         })
     }
 
@@ -787,10 +815,11 @@ fn place_in_element(line: &str, parameter: Option<&str>) -> Place {
         if is_source(line) {
             return place_in_source(line, "dc").map_or(Place::Whole, Place::At);
         }
-        let value = words.iter().skip(3).find(|(_, word)| is_plain(word));
-        let value = value.map(|(at, _)| at.clone());
-        return value
-            .or_else(|| place_of(line, &letter.to_string()))
+        // In `R='time < 5m ? 1G : 10m'` all of the formula is the value.
+        let named = place_of(line, &letter.to_string());
+        let plain = || words.iter().skip(3).find(|(_, word)| is_plain(word));
+        return named
+            .or_else(|| plain().map(|(at, _)| at.clone()))
             .map_or(Place::Whole, Place::At);
     };
     if let Some(at) = place_of(line, parameter) {
@@ -853,8 +882,11 @@ fn place_of(line: &str, name: &str) -> Option<std::ops::Range<usize>> {
             let value = words(line.get(start..)?).next().unwrap_or_default();
             // The value ends at a comma or at the bracket of the `.model`.
             let mut depth = 0_i32;
+            let mut is_quoted = false;
             let end = value.find(|c: char| {
+                is_quoted ^= c == '\'';
                 match c {
+                    _ if is_quoted => return false,
                     '(' | '{' => depth += 1,
                     ')' | '}' => depth -= 1,
                     _ => {}
@@ -1178,6 +1210,46 @@ R9 a b 1
         ] {
             assert!(matches!(run(c.clone()), Err(Error::Change(_))), "{c:?}");
         }
+    }
+
+    #[test]
+    fn a_change_of_the_temperature_leaves_the_others_at_their_parts() {
+        let deck = deck(".temp 50\nV1 in 0 10\nR1 in out 1k\nR2 out 0 1k").unwrap();
+        let changes = [change("TEMP", None, "25"), change("R1", None, "3k")];
+        let text = deck
+            .text(&".op".parse().unwrap(), &changes, Probes::default())
+            .unwrap();
+        assert!(
+            text.contains(".temp 25\nV1 in 0 10\nR1 in out 3000\nR2 out 0 1k\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_formula_is_one_value() {
+        let deck = deck(
+            "R9 in out R='time < 5m ? 1G : 10m'\nR8 a b r = 'i(V1) > 10m ? 1 : 2' tc1=5m\nC1 a b C=1u ic = 5\nR1 a b {R}\nR2 a b {2*V(a)}\nR3 a b {rev(2)*timer}",
+        )
+        .unwrap();
+        for (name, value, is_behavioral) in [
+            ("R9", "'time < 5m ? 1G : 10m'", true),
+            ("R8", "'i(V1) > 10m ? 1 : 2'", true),
+            ("C1", "1u", false),
+            ("R1", "{R}", false),
+            ("R2", "{2*V(a)}", true),
+            ("R3", "{rev(2)*timer}", false),
+        ] {
+            assert_eq!(deck.value(name, None), Some(value));
+            assert_eq!(deck.is_behavioral(name), is_behavioral, "{name}");
+        }
+        let changes = [change("R9", None, "2k"), change("R8", Some("r"), "3")];
+        let text = deck
+            .text(&".op".parse().unwrap(), &changes, Probes::default())
+            .unwrap();
+        assert!(
+            text.contains("R9 in out R=2000\nR8 a b r = 3 tc1=5m\n"),
+            "{text}"
+        );
     }
 
     #[test]
