@@ -1229,7 +1229,11 @@ R9 a b 1
             .text(&".op".parse().unwrap(), &changes, Probes::default())
             .unwrap();
         assert!(
-            text.contains(".temp 25\nV1 in 0 10\nR1 in out 3000\nR2 out 0 1k\n"),
+            text.contains("V1 in 0 10\nR1 in out 3000\nR2 out 0 1k\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(".temp 25\n") && !text.contains(".temp 50"),
             "{text}"
         );
     }
