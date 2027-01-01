@@ -10,6 +10,8 @@ pub const TOLERANCE: &str = "spice.run.tolerance";
 pub const UNKNOWN: &str = "spice.run.unknown-line";
 /// An analysis ended before its end, and has the results up to there.
 pub const CUT_SHORT: &str = "spice.run.cut-short";
+/// ngspice did not take the settings of an analysis and ran its own.
+pub const DEFAULTS: &str = "spice.run.defaults";
 /// Parts have start values that the analysis does not use.
 pub const INITIAL: &str = "spice.run.initial-values";
 /// A netlist has models of switches that only the mode for PSpice reads.

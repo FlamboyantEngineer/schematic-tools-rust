@@ -3,6 +3,8 @@
 use std::fmt;
 
 use crate::Error;
+#[cfg(not(target_family = "wasm"))]
+use crate::number;
 
 /// An analysis that ngspice can run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -108,6 +110,27 @@ impl Analysis {
         words(&self.arguments)
     }
 
+    /// Why a range of frequencies makes no sense. ngspice runs another one then, gives nothing or crashes.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn wrong_range(&self) -> Option<String> {
+        let is_scale = |w: &&str| {
+            let mut all = ["dec", "oct", "lin"].iter();
+            all.any(|s| w.eq_ignore_ascii_case(s))
+        };
+        let mut range = self.arguments().skip_while(|w| !is_scale(w)).skip(2);
+        let (first, last) = (range.next()?, range.next()?);
+        if number::parse(last)? >= number::parse(first)? {
+            return None;
+        }
+        let why = format!("{self}: the last frequency, {last}, is below the first");
+        let is_mega = number::parse(last) != number::schematic(last);
+        Some(if is_mega {
+            format!("{why}. SPICE reads M as a thousandth: write Meg for a million")
+        } else {
+            why
+        })
+    }
+
     /// The analysis that a line of a netlist asks for. `None` when the line is something else.
     pub(crate) fn of_line(line: &str) -> Option<Result<Self, Error>> {
         let word = line.trim_start().strip_prefix('.')?;
@@ -165,10 +188,19 @@ impl std::str::FromStr for Analysis {
     }
 }
 
-/// Words at the spaces that are outside of brackets: `v(a, b)` and `{2 * t}` are one each.
+/// Words at the spaces that are outside of brackets and quotes: `v(a, b)`, `{2 * t}` and `'2 * t'` are one each.
 pub(crate) fn words(text: &str) -> impl Iterator<Item = &str> {
     let mut depth = 0_usize;
+    // A single quote begins nothing.
+    let has_pairs = text.matches('\'').count().is_multiple_of(2);
+    let mut is_quoted = false;
     text.split(move |c: char| {
+        if has_pairs && c == '\'' {
+            is_quoted = !is_quoted;
+        }
+        if is_quoted {
+            return false;
+        }
         match c {
             '(' | '{' => depth += 1,
             ')' | '}' => depth = depth.saturating_sub(1),
@@ -182,6 +214,38 @@ pub(crate) fn words(text: &str) -> impl Iterator<Item = &str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_range_of_frequencies_rises() {
+        for (line, has_hint) in [
+            (".ac dec 20 10 10M", true),
+            (".noise v(out) V1 dec 10 1k 10", false),
+            (".sens v(out) ac lin 5 10 1m", false),
+        ] {
+            let why = line.parse::<Analysis>().unwrap().wrong_range().unwrap();
+            assert_eq!(why.contains("write Meg"), has_hint, "{why}");
+        }
+        for line in [
+            ".ac dec 20 10 10Meg",
+            ".sp lin 1 1k 1k",
+            ".ac dec 20 {a} 1",
+            ".op",
+            ".tran 1 1m",
+        ] {
+            assert_eq!(
+                line.parse::<Analysis>().unwrap().wrong_range(),
+                None,
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn quotes_keep_words_together() {
+        let all = |text| words(text).collect::<Vec<_>>();
+        assert_eq!(all("R='a < (b' c"), ["R='a < (b'", "c"]);
+        assert_eq!(all("it's a"), ["it's", "a"]);
+    }
 
     #[test]
     fn every_analysis_checks_its_settings() {

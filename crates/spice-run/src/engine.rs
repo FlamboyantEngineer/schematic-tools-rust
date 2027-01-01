@@ -30,6 +30,8 @@ const LARGEST: u64 = 1 << 29;
 const MOST_NUMBERS: usize = 1 << 27;
 /// How much of what ngspice says is kept.
 const SAID: u64 = 4 << 20;
+/// What the program says while it runs, by its own hand. Through a pipe its errors would come before the marks.
+const LOG: &str = "said.txt";
 /// Stands in the output before each analysis.
 const MARK: &str = "##run";
 
@@ -139,6 +141,9 @@ impl Engine {
                  nothing but a resistor at it will do for a circuit with one",
                 deck.ports()
             )));
+        }
+        if let Some(why) = analyses.iter().find_map(Analysis::wrong_range) {
+            return Err(Error::Analysis(why));
         }
         if job.variants.len() > MOST_VARIANTS {
             return Err(Error::Change(format!(
@@ -322,7 +327,7 @@ impl Engine {
                     &format!("commands\n.control\n{lines}\nquit\n.endc\n.end\n"),
                 )?;
                 let mut command = Command::new(program);
-                command.args(["-b", SCRIPT]);
+                command.args(["-b", "-o", LOG, SCRIPT]);
                 Ok(command)
             }
             Self::Library {
@@ -389,8 +394,13 @@ fn finish(
     limit: Duration,
     stop: &dyn Fn() -> bool,
 ) -> Result<String, Error> {
-    let log = place.join("output.txt");
+    let (log, own_log) = (place.join("output.txt"), place.join(LOG));
     let failed = |e: std::io::Error| Error::Engine(format!("ngspice could not be started: {e}"));
+    // That of the process before this one.
+    match std::fs::remove_file(&own_log) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(failed(e)),
+        _ => {}
+    }
     // A file takes any amount of output while nobody reads it.
     let out = std::fs::File::create(&log).map_err(failed)?;
     command
@@ -425,8 +435,12 @@ fn finish(
         std::thread::sleep(LOOK);
     };
     let mut said = Vec::new();
-    let file = std::fs::File::open(&log).map_err(failed)?;
-    file.take(SAID).read_to_end(&mut said).map_err(failed)?;
+    for log in [&log, &own_log] {
+        // The library has no log of its own.
+        if let Ok(file) = std::fs::File::open(log) {
+            file.take(SAID).read_to_end(&mut said).map_err(failed)?;
+        }
+    }
     // A program on Windows ends its lines with two characters.
     let said = String::from_utf8_lossy(&said).replace("\r\n", "\n");
     if !said.contains(MARK) {
@@ -512,6 +526,15 @@ fn result(file: &Path, variant: usize, analysis: &Analysis, said: &str) -> Run {
     let is_cut = said.lines().any(|l| {
         l.to_ascii_lowercase().contains("simulation(s) aborted") || l.contains("Timestep too small")
     });
+    // `Warning, ngspice assumes default parameter(s) for ac simulation`.
+    if said.contains("ngspice assumes default parameter") {
+        run.notes.push(Diagnostic::warning(
+            codes::DEFAULTS,
+            format!(
+                "ngspice did not take the settings of {analysis} and ran its own in their place"
+            ),
+        ));
+    }
     if is_cut && run.failure.is_none() {
         run.notes.push(Diagnostic::warning(
             codes::CUT_SHORT,
@@ -538,6 +561,8 @@ fn reason(said: &str) -> String {
         .map(str::trim)
         // Said of every parameter that a model does not have, without harm.
         .filter(|l| !l.is_empty() && !l.starts_with("GET ERROR"))
+        // `ngspice-42 done` is its last word in any case.
+        .filter(|l| !(l.starts_with("ngspice-") && l.ends_with(" done")))
         .collect();
     let tells = |l: &str| {
         let l = l.to_ascii_lowercase();
@@ -608,7 +633,9 @@ mod tests {
             "Error on line 3 or its substitute:\nq1 a b c nomodel"
         );
         assert_eq!(part(said, 2), "");
-        assert_eq!(reason(""), "ngspice ended without a result");
+        for nothing in ["", "ngspice-42 done\n"] {
+            assert_eq!(reason(nothing), "ngspice ended without a result");
+        }
     }
 
     #[test]

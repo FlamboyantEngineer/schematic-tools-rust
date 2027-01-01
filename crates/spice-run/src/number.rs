@@ -133,6 +133,15 @@ fn digits(text: &str) -> usize {
 /// assert_eq!(spice_run::number::show(-1e-27, "A"), "0 A");
 /// ```
 pub fn show(value: f64, unit: &str) -> String {
+    show_to(value, unit, 4)
+}
+
+/// As [`show`], with up to `digits` digits, for values that are close to each other.
+///
+/// ```
+/// assert_eq!(spice_run::number::show_to(0.562_512_3, "V", 6), "562.512 mV");
+/// ```
+pub fn show_to(value: f64, unit: &str, digits: u8) -> String {
     const PREFIXES: [&str; 11] = ["f", "p", "n", "µ", "m", "", "k", "M", "G", "T", "P"];
     if !value.is_finite() {
         return "not a number".to_owned();
@@ -142,25 +151,29 @@ pub fn show(value: f64, unit: &str) -> String {
         return format!("0 {unit}").trim_end().to_owned();
     }
     if matches!(unit, "dB" | "°" | "%") {
-        return format!("{} {unit}", short(value)).trim_end().to_owned();
+        return format!("{} {unit}", short(value, digits))
+            .trim_end()
+            .to_owned();
     }
     // A value that rounds up to 1000 takes the next prefix.
-    let rounded = (value.abs() * (1.0 + 5e-5)).log10().div_euclid(3.0);
+    let rounded = (value.abs() * (1.0 + 0.5 * 10f64.powi(1 - i32::from(digits))))
+        .log10()
+        .div_euclid(3.0);
     let step = rounded.clamp(-5.0, 5.0);
     let prefix = PREFIXES.get((step + 5.0) as usize).copied().unwrap_or("");
     let scaled = value / 10f64.powf(step * 3.0);
-    format!("{} {prefix}{unit}", short(scaled))
+    format!("{} {prefix}{unit}", short(scaled, digits))
         .trim_end()
         .to_owned()
 }
 
-/// Up to four significant digits, without zeros at the end.
-fn short(value: f64) -> String {
+/// Up to so many significant digits, without zeros at the end.
+fn short(value: f64, digits: u8) -> String {
     if value == 0.0 {
         return "0".to_owned();
     }
     let before = value.abs().log10().floor() as i32 + 1;
-    let places = (4 - before).clamp(0, 12) as usize;
+    let places = (i32::from(digits) - before).clamp(0, 12) as usize;
     let text = format!("{value:.places$}");
     if text.contains('.') {
         text.trim_end_matches('0').trim_end_matches('.').to_owned()
