@@ -735,8 +735,12 @@ pub fn unit_of(signal: &Signal) -> &'static str {
 }
 
 /// A name as ngspice may have written it: in small letters, and with `_` for what it cannot have in a name.
-fn folded(name: &str) -> String {
-    let name = name.trim().to_lowercase();
+pub(crate) fn folded(name: &str) -> String {
+    of_netlist(name).to_lowercase()
+}
+
+/// The name of a net as KiCad writes it into a netlist: `Net-(D1-A)` is `Net-_D1-A_`.
+pub fn of_netlist(name: &str) -> String {
     let plain = |c: char| {
         if matches!(c, '(' | ')' | ' ' | '[' | ']' | '{' | '}' | '<' | '>' | '=') {
             '_'
@@ -744,7 +748,7 @@ fn folded(name: &str) -> String {
             c
         }
     };
-    name.chars().map(plain).collect()
+    name.trim().chars().map(plain).collect()
 }
 
 /// The signal that `name` stands for. Nets may be written as in the schematic, `V(Net-(D1-A))`. An element may

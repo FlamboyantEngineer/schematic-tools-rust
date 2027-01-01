@@ -59,6 +59,8 @@ pub enum Error {
     Analysis(String),
     /// A change of a value does not fit the netlist.
     Change(String),
+    /// The netlist has a part that ngspice cannot read.
+    Circuit(String),
     /// ngspice could not be started.
     Engine(String),
     /// ngspice gave no result. Holds what it said about that.
@@ -86,6 +88,7 @@ impl std::fmt::Display for Error {
             Self::Unsafe(why)
             | Self::Analysis(why)
             | Self::Change(why)
+            | Self::Circuit(why)
             | Self::Engine(why)
             | Self::Failed(why)
             | Self::Results(why)

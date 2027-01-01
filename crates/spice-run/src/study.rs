@@ -122,12 +122,16 @@ fn named(name: &str, parameter: Option<&str>) -> String {
     parameter.map_or_else(|| name.to_owned(), |p| format!("{name}.{p}"))
 }
 
-/// The element and its parameter in `M1.W`.
+/// The element and its parameter in `M1.W`. `V(/out)` is the voltage that a net starts with.
 ///
 /// # Errors
 /// [`Error::Change`] for a text that names nothing.
 pub fn target(what: &str) -> Result<(String, Option<String>), Error> {
     let what = what.trim();
+    // The start value of a net, whose name can have a dot.
+    if let Some(net) = crate::deck::net_of(what) {
+        return Ok((format!("V({net})"), None));
+    }
     let (name, parameter) = what
         .split_once('.')
         .map_or((what, None), |(n, p)| (n, Some(p.to_owned())));
@@ -697,6 +701,14 @@ mod tests {
 
     fn deck(text: &str) -> Deck {
         Deck::read(text, "", &mut |_| None).unwrap()
+    }
+
+    #[test]
+    fn what_a_change_names() {
+        let of = |text: &str| target(text).unwrap();
+        assert_eq!(of("M1.W"), ("M1".to_owned(), Some("W".to_owned())));
+        assert_eq!(of("v(/3.3V)"), ("V(/3.3V)".to_owned(), None));
+        assert!(target("R1.").is_err() && target("R 1").is_err());
     }
 
     #[test]
