@@ -52,6 +52,11 @@ The value of `R9 a b R='time < 5m ? 1G : 10m'` is the whole formula. `Deck::is_b
 Frequencies that fall, as in `.ac dec 20 10 10M`, are refused before the start: ngspice runs another range then, gives nothing
 or crashes. Other settings that it does not take give a note, `spice.run.defaults`.
 
+ngspice takes a net that the circuit does not have as a new one, and gives 0 for it in `.noise`, `.tf` and `.sens`. So the nets and
+sources in the line of an analysis get the names of the netlist (`Net-(C1-Pad1)` is `Net-_C1-Pad1_`, `BT1` is `VBT1`), and one
+that is not there is refused. In a transient a source with `SIN`, `PULSE` or another function of time does not use its DC value:
+a change of it gives a note, `spice.run.no-effect`, with the parameters to change instead.
+
 The currents into all pins are `i(r1)` and `i(q1:c)`, the powers `r1:power`. `.probe alli` gives the first; the powers
 are asked for element by element, since ngspice 42 ignores `.probe allp`.
 
