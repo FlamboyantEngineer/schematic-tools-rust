@@ -145,6 +145,9 @@ impl Engine {
         if let Some(why) = analyses.iter().find_map(Analysis::wrong_range) {
             return Err(Error::Analysis(why));
         }
+        for analysis in analyses {
+            deck.line_for(analysis)?;
+        }
         if job.variants.len() > MOST_VARIANTS {
             return Err(Error::Change(format!(
                 "there are more than {MOST_VARIANTS} variants"

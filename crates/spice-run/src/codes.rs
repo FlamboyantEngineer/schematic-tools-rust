@@ -16,3 +16,5 @@ pub const DEFAULTS: &str = "spice.run.defaults";
 pub const INITIAL: &str = "spice.run.initial-values";
 /// A netlist has models of switches that only the mode for PSpice reads.
 pub const SWITCH: &str = "spice.run.switch-model";
+/// A changed value that the analysis does not use.
+pub const NO_EFFECT: &str = "spice.run.no-effect";
