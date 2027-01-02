@@ -55,7 +55,9 @@ or crashes. Other settings that it does not take give a note, `spice.run.default
 ngspice takes a net that the circuit does not have as a new one, and gives 0 for it in `.noise`, `.tf` and `.sens`. So the nets and
 sources in the line of an analysis get the names of the netlist (`Net-(C1-Pad1)` is `Net-_C1-Pad1_`, `BT1` is `VBT1`), and one
 that is not there is refused. In a transient a source with `SIN`, `PULSE` or another function of time does not use its DC value:
-a change of it gives a note, `spice.run.no-effect`, with the parameters to change instead.
+a change of it gives a note, `spice.run.no-effect`, with the parameters to change instead. In all other analyses a change of a
+parameter of that function, such as `V1.ampl`, gives this note, unless the source has no DC value and ngspice takes that of the
+function at the start.
 
 The currents into all pins are `i(r1)` and `i(q1:c)`, the powers `r1:power`. `.probe alli` gives the first; the powers
 are asked for element by element, since ngspice 42 ignores `.probe allp`.

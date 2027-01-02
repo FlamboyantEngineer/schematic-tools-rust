@@ -345,6 +345,32 @@ impl Deck {
         ))
     }
 
+    /// Why another value of this parameter of a source changes nothing outside of a transient, which alone follows its
+    /// function of time.
+    #[cfg(any(test, not(target_family = "wasm")))]
+    fn only_in_transient(&self, name: &str, parameter: &str) -> Option<String> {
+        let function = self.time_function(name)?;
+        let line = self.lines.get(self.line_of(name)?)?;
+        let is = |key: &str| parameter.eq_ignore_ascii_case(key);
+        if ["dc", "ac", "ph"].into_iter().any(is) {
+            return None;
+        }
+        place_in_source(line, parameter)?;
+        // Without a DC value the source has that of its function at the start.
+        let is_used = match function {
+            "PULSE" | "EXP" => is("y1"),
+            "SIN" => place_in_source(line, "phase").is_some(),
+            _ => true,
+        };
+        if is_used && place_in_source(line, "dc").is_none() {
+            return None;
+        }
+        Some(format!(
+            "{name}.{parameter} belongs to the {function} function of {name}, which only a transient follows. Change {name} \
+             for its DC value instead"
+        ))
+    }
+
     /// The mode in which ngspice reads the models of this netlist. `VSWITCH` and `ISWITCH` are models of PSpice, which
     /// ngspice knows in its modes for PSpice only.
     pub fn compatibility(&self, wanted: Compatibility) -> Compatibility {
@@ -366,8 +392,8 @@ impl Deck {
         }
     }
 
-    /// What to know about a run with these changes: start values and DC values that it does not use, and another mode for its
-    /// models.
+    /// What to know about a run with these changes: start values and values of sources that it does not use, and another mode
+    /// for its models.
     #[cfg(any(test, not(target_family = "wasm")))]
     pub(crate) fn advice(
         &self,
@@ -414,6 +440,11 @@ impl Deck {
                     && (is_plain(c.value.trim()) || number::schematic(&c.value).is_some())
             });
             let told = of_dc.filter_map(|c| self.without_dc(&c.name));
+            out.extend(told.map(|text| Diagnostic::warning(codes::NO_EFFECT, text)));
+        } else {
+            let told = changes
+                .iter()
+                .filter_map(|c| self.only_in_transient(&c.name, c.parameter.as_deref()?));
             out.extend(told.map(|text| Diagnostic::warning(codes::NO_EFFECT, text)));
         }
         if self.compatibility(wanted) != wanted {
@@ -1596,6 +1627,41 @@ R9 a b 1
             (".ac dec 2 10 1k", change("V1", None, "5")),
         ] {
             assert_eq!(said(line, change), "");
+        }
+    }
+
+    #[test]
+    fn a_value_that_only_a_transient_uses_is_told() {
+        let deck = deck(
+            "V1 a 0 DC 0 SIN( 0 1 1k ) AC 1\nV2 b 0 PULSE(0 5 0 1n 1n 1m 2m)\nV3 c 0 SIN(0 1 1k)\n\
+             V4 d 0 SIN(0 1 1k 0 0 90)\nR1 a b 1k",
+        )
+        .unwrap();
+        let said = |line: &str, name: &str, parameter: &str| {
+            let change = change(name, Some(parameter), "5");
+            let all = deck.advice(&line.parse().unwrap(), &[change], Compatibility::Ngspice);
+            all.iter().map(|n| n.message.clone()).collect::<String>()
+        };
+        for (line, name, parameter) in [
+            (".op", "V1", "ampl"),
+            (".ac dec 2 10 1k", "V1", "F"),
+            (".tf v(a) V1", "V2", "y2"),
+            (".op", "V3", "ampl"),
+        ] {
+            let text = said(line, name, parameter);
+            let begin = format!("{name}.{parameter} belongs to the ");
+            assert!(text.starts_with(&begin), "{line}: {text}");
+            assert!(text.contains(&format!("Change {name} for its DC value")));
+        }
+        for (line, name, parameter) in [
+            (".tran 1u 1m", "V1", "ampl"),
+            (".op", "V1", "dc"),
+            (".ac dec 2 10 1k", "V1", "ac"),
+            // ngspice takes the value of the function at the start where a source has no DC value.
+            (".op", "V2", "y1"),
+            (".op", "V4", "ampl"),
+        ] {
+            assert_eq!(said(line, name, parameter), "", "{line} {name}");
         }
     }
 
