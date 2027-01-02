@@ -22,6 +22,13 @@ fn edit(value: Value) -> SymbolEdit {
     serde_json::from_value(value).unwrap()
 }
 
+fn swap_pins() -> SymbolEdit {
+    edit(json!({"pins": [
+        {"number": "1", "new_number": "2"},
+        {"number": "2", "new_number": "1"}
+    ]}))
+}
+
 /// The diode as a reader of a KiCad library gives it, with these `Sim.Pins`.
 fn from_library(pins: &str) -> SchSymbol {
     let mut s = diode();
@@ -32,8 +39,7 @@ fn from_library(pins: &str) -> SchSymbol {
 
 #[test]
 fn a_simulation_model_follows_the_numbers_of_its_pins() {
-    let swap = edit(json!({"pins": [{"number": "1", "new_number": "2"},
-                                    {"number": "2", "new_number": "1"}]}));
+    let swap = swap_pins();
     let (after, warnings) = apply(&diode(), &swap).unwrap();
     let nodes = after.simulation.unwrap().nodes;
     let nodes: Vec<_> = nodes
@@ -46,6 +52,9 @@ fn a_simulation_model_follows_the_numbers_of_its_pins() {
     let (after, warnings) = apply(&from_library("2=A 1=K"), &swap).unwrap();
     assert_eq!(after.properties["Sim.Pins"], "1=A 2=K");
     assert_eq!(warnings, []);
+    let spaced = from_library(r#"2 = A keep 1= K 7="X""#);
+    let (mapped, _) = apply(&spaced, &swap).unwrap();
+    assert_eq!(mapped.properties["Sim.Pins"], r#"1=A keep 2=K 7="X""#);
     let (after, _) = apply(&from_library(r#""2"="the \" node" 1=K 7=X"#), &swap).unwrap();
     assert_eq!(after.properties["Sim.Pins"], r#"1="the \" node" 2=K 7=X"#);
 }
@@ -55,7 +64,7 @@ fn quotes_and_equals_signs_survive_pin_renames_and_removals() {
     let mut symbol = from_library(r#"2="the \" node" 1=K"#);
     symbol.properties.insert("Sim.Device".into(), "D".into());
     let rename = |from: &str, to: &str| edit(json!({"pins": [{"number": from, "new_number": to}]}));
-    let number = "A\"=2";
+    let number = "A\"=2\\";
     let (renamed, _) = apply(&symbol, &rename("2", number)).unwrap();
     let model = kicad_tools::library::simulation(&renamed).unwrap();
     assert_eq!(model.nodes[0].pin.as_deref(), Some(number));
@@ -73,8 +82,7 @@ fn a_kicad_library_keeps_the_model_of_renumbered_pins() {
     use kicad_tools::library::{put_symbol, read_symbol, simulation, update_symbol};
     let library = put_symbol(None, &diode(), false).unwrap().text;
     let before = read_symbol(&library, "D1").unwrap().item;
-    let swap = edit(json!({"pins": [{"number": "1", "new_number": "2"},
-                                    {"number": "2", "new_number": "1"}]}));
+    let swap = swap_pins();
     let (after, _) = apply(&before, &swap).unwrap();
     let library = update_symbol(&library, "D1", &after).unwrap().text;
     let model = simulation(&read_symbol(&library, "D1").unwrap().item).unwrap();

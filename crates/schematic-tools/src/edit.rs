@@ -10,13 +10,13 @@ mod shapes;
 pub use changes::{Change, PinChange, changes};
 pub use shapes::{ShapeDescription, describe_shapes};
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use ecad_model::Diagnostic;
 use ecad_model::geometry::{Coord, Point, Shape, mm, to_mm};
 use ecad_model::schematic::{
-    Field, FieldRole, Pin, PinDecoration, PinElectrical, SchGraphic, SchSymbol,
+    Field, FieldRole, Pin, PinDecoration, PinElectrical, SchGraphic, SchSymbol, simulation_entry,
+    write_simulation_word,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -584,36 +584,36 @@ fn renumber_sim_pins(
     }
     let mut left = BTreeSet::new();
     let mut rewrite = |text: &mut String| {
-        let mut out = Vec::new();
+        let mut out = String::new();
         let mut changed = false;
-        let pairs = text.split(sim_separator(char::is_whitespace));
-        for pair in pairs.filter(|p| !p.is_empty()) {
-            let Some(end) = pair.find(sim_separator(|c| c == '=')) else {
-                out.push(Cow::Borrowed(pair));
-                continue;
-            };
-            let (pin, node) = pair.split_at(end);
-            let quoted = pin.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
-            let number = quoted.map_or(Cow::Borrowed(pin), |s| Cow::Owned(s.replace("\\\"", "\"")));
-            if edit.remove_pins.iter().any(|n| n == number.as_ref()) {
-                left.insert(number.into_owned());
+        let mut input = text.trim_start();
+        while !input.is_empty() {
+            let (number, node, rest) = simulation_entry(input);
+            // Keep the spelling of unchanged entries and any words outside the pin map.
+            let entry = input[..input.len() - rest.len()].trim_end();
+            input = rest;
+            if node.is_some() && edit.remove_pins.contains(&number) {
+                left.insert(number);
                 changed = true;
-            } else if let Some(&new) = renumbered.get(number.as_ref())
-                && new != number.as_ref()
+                continue;
+            }
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            if let Some(node) = node
+                && let Some(&new) = renumbered.get(number.as_str())
+                && new != number
             {
-                let word = if new.contains(['"', '=']) {
-                    format!("\"{}\"{node}", new.replace('"', "\\\""))
-                } else {
-                    format!("{new}{node}")
-                };
-                out.push(Cow::Owned(word));
+                write_simulation_word(&mut out, new, false);
+                out.push('=');
+                write_simulation_word(&mut out, &node, false);
                 changed = true;
             } else {
-                out.push(Cow::Borrowed(pair));
+                out.push_str(entry);
             }
         }
         if changed {
-            *text = out.join(" ");
+            *text = out;
         }
     };
     for (_, value) in s.properties.iter_mut().filter(|(key, _)| is_map(key)) {
@@ -629,17 +629,6 @@ fn renumber_sim_pins(
             pins.join(", ")
         );
         warnings.push(about_pins(codes::NODE_LEFT_OPEN, message, &pins));
-    }
-}
-
-/// Spaces and equals signs in a quoted pin or node are part of its name. Inside quotes,
-/// a backslash before a quote makes it literal.
-fn sim_separator(test: impl Fn(char) -> bool) -> impl FnMut(char) -> bool {
-    let (mut quoted, mut escaped) = (false, false);
-    move |c| {
-        quoted ^= c == '"' && !escaped;
-        escaped = quoted && c == '\\';
-        !quoted && test(c)
     }
 }
 

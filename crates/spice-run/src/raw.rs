@@ -41,11 +41,11 @@ pub struct Signal {
 pub fn read(bytes: &[u8]) -> Result<Vec<Plot>, Error> {
     let mut rest = bytes;
     let mut plots = Vec::new();
+    let mut remaining = LIMIT;
     while !rest.trim_ascii_start().is_empty() {
-        plots.push(plot(&mut rest)?);
-    }
-    for plot in &mut plots {
-        tidy(plot);
+        let mut plot = plot(&mut rest, &mut remaining)?;
+        tidy(&mut plot);
+        plots.push(plot);
     }
     if plots.is_empty() {
         return Err(bad("the result file is empty"));
@@ -116,7 +116,7 @@ fn tidy(plot: &mut Plot) {
 impl Plot {
     /// One plot for each pass of a sweep whose axis starts again, as it does for every value of a second source. `names`
     /// gives the name of a pass by its place. The axis rises in all of them, also when the sweep went down.
-    pub(crate) fn passes(self, names: impl Fn(usize) -> String) -> Vec<Self> {
+    pub(crate) fn passes(mut self, names: impl Fn(usize) -> String) -> Vec<Self> {
         let Some(axis) = self.signals.first() else {
             return vec![self];
         };
@@ -127,10 +127,19 @@ impl Plot {
             .map_or(1.0, |(a, b)| b - a);
         let backs = axis.real.array_windows::<2>().enumerate();
         let backs = backs.filter(|(_, [a, b])| (b - a) * direction < 0.0);
-        let mut starts: Vec<usize> = backs.map(|(i, _)| i + 1).collect();
-        starts.insert(0, 0);
+        let mut starts = vec![0];
+        starts.extend(backs.map(|(i, _)| i + 1));
+        if starts.len() == 1 {
+            if direction < 0.0 {
+                for signal in &mut self.signals {
+                    signal.real.reverse();
+                    signal.imaginary.reverse();
+                }
+            }
+            self.part.clear();
+            return vec![self];
+        }
         let ends = starts.iter().skip(1).copied().chain([axis.real.len()]);
-        let is_one = starts.len() == 1;
         let cut = |all: &[f64], start: usize, end: usize| {
             let mut own = all.get(start..end).unwrap_or_default().to_vec();
             if direction < 0.0 {
@@ -144,7 +153,7 @@ impl Plot {
             .enumerate()
             .map(|(i, (start, end))| Self {
                 name: self.name.clone(),
-                part: if is_one { String::new() } else { names(i) },
+                part: names(i),
                 signals: self
                     .signals
                     .iter()
@@ -175,12 +184,13 @@ fn line<'a>(rest: &mut &'a [u8]) -> Option<&'a str> {
     std::str::from_utf8(now).ok().map(str::trim_end)
 }
 
-fn plot(rest: &mut &[u8]) -> Result<Plot, Error> {
+fn plot(rest: &mut &[u8], remaining: &mut usize) -> Result<Plot, Error> {
     let mut plot = Plot::default();
     let (mut variables, mut points, mut complex) = (0_usize, 0_usize, false);
     let count = |text: &str| text.trim().parse().map_err(|_| bad("a count is damaged"));
-    loop {
-        let text = line(rest).ok_or_else(|| bad("the result file is cut short"))?;
+    let cut = || bad("the result file is cut short");
+    let binary = loop {
+        let text = line(rest).ok_or_else(cut)?;
         let Some((key, value)) = text.split_once(':') else {
             continue;
         };
@@ -190,45 +200,60 @@ fn plot(rest: &mut &[u8]) -> Result<Plot, Error> {
             "no. variables" => variables = count(value)?,
             "no. points" => points = count(value)?,
             "variables" => plot.signals = signals(rest, variables)?,
-            "binary" => {
-                let size = size(variables, points, complex)?;
-                let length = size * size_of::<f64>();
-                let data = rest
-                    .split_at_checked(length)
-                    .ok_or_else(|| bad("the result file is cut short"))?;
-                *rest = data.1;
-                // ngspice writes numbers as the computer has them, and it runs on this one.
-                let numbers = data.0.as_chunks::<8>().0.iter();
-                fill(&mut plot, complex, numbers.map(|b| f64::from_ne_bytes(*b)));
-                return Ok(plot);
-            }
-            "values" => {
-                let size = size(variables, points, complex)?;
-                let mut numbers = Vec::new();
-                while numbers.len() < size {
-                    let text = line(rest).ok_or_else(|| bad("the result file is cut short"))?;
-                    // The first signal has the number of its point in front.
-                    let Some(value) = text.split_whitespace().last() else {
-                        continue;
-                    };
-                    for part in value.split(',') {
-                        numbers.push(part.parse().map_err(|_| bad("a value is damaged"))?);
-                    }
-                }
-                fill(&mut plot, complex, numbers.into_iter());
-                return Ok(plot);
-            }
+            "binary" => break true,
+            "values" => break false,
             _ => {}
         }
+    };
+    if variables == 0 || variables != plot.signals.len() {
+        return Err(bad("the number of signals does not match the list"));
     }
-}
-
-fn size(variables: usize, points: usize, complex: bool) -> Result<usize, Error> {
     let size = variables.checked_mul(points);
     let size = size.and_then(|n| n.checked_mul(if complex { 2 } else { 1 }));
-    size.filter(|n| *n <= LIMIT).ok_or_else(|| {
+    let size = size.filter(|n| *n <= *remaining).ok_or_else(|| {
         bad("there are too many points: simulate a shorter time or take longer steps")
-    })
+    })?;
+    *remaining -= size;
+    if binary {
+        let (data, after) = rest
+            .split_at_checked(size * size_of::<f64>())
+            .ok_or_else(cut)?;
+        *rest = after;
+        // The full binary payload is present. Reserve once per trace, without rounding a
+        // large sweep up to the next power of two. Text headers alone cannot prove its size.
+        for signal in &mut plot.signals {
+            signal.real.reserve_exact(points);
+            if complex && signal.kind != "frequency" {
+                signal.imaginary.reserve_exact(points);
+            }
+        }
+        // ngspice writes numbers as the computer has them, and it runs on this one.
+        let mut numbers = data
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| f64::from_ne_bytes(*b));
+        let mut next = || numbers.next().ok_or_else(cut);
+        fill(&mut plot, points, || {
+            Ok((next()?, complex.then(&mut next).transpose()?))
+        })?;
+    } else {
+        let damaged = || bad("a value is damaged");
+        let number = |s: &str| s.parse().map_err(|_| damaged());
+        // The first signal has the number of its point in front.
+        let mut values =
+            std::iter::from_fn(|| line(rest)).filter_map(|s| s.split_whitespace().next_back());
+        fill(&mut plot, points, || {
+            let value = values.next().ok_or_else(cut)?;
+            if complex {
+                let (real, imaginary) = value.split_once(',').ok_or_else(damaged)?;
+                Ok((number(real)?, Some(number(imaginary)?)))
+            } else {
+                Ok((number(value)?, None))
+            }
+        })?;
+    }
+    Ok(plot)
 }
 
 fn signals(rest: &mut &[u8], count: usize) -> Result<Vec<Signal>, Error> {
@@ -266,25 +291,24 @@ fn bare(name: &str, kind: &str) -> String {
     }
 }
 
-fn fill(plot: &mut Plot, complex: bool, mut numbers: impl Iterator<Item = f64>) {
-    while let Some(first) = numbers.next() {
-        let mut next = Some(first);
+fn fill(
+    plot: &mut Plot,
+    points: usize,
+    mut next: impl FnMut() -> Result<(f64, Option<f64>), Error>,
+) -> Result<(), Error> {
+    for _ in 0..points {
         for signal in &mut plot.signals {
-            signal
-                .real
-                .push(next.or_else(|| numbers.next()).unwrap_or(f64::NAN));
-            next = None;
-            if complex {
-                signal.imaginary.push(numbers.next().unwrap_or(f64::NAN));
+            let (real, imaginary) = next()?;
+            signal.real.push(real);
+            // The frequency is real even when ngspice writes it as a complex number.
+            if let Some(value) = imaginary
+                && signal.kind != "frequency"
+            {
+                signal.imaginary.push(value);
             }
         }
     }
-    // The frequency of an AC analysis is real, though it is written with the others.
-    for signal in &mut plot.signals {
-        if signal.kind == "frequency" {
-            signal.imaginary.clear();
-        }
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -301,12 +325,15 @@ mod tests {
         assert_eq!(units.collect::<Vec<_>>(), ["", "Ω", "Ω"]);
     }
 
+    fn binary(header: &str, numbers: [f64; 4]) -> Vec<u8> {
+        let mut bytes = format!("{header}Binary:\n").into_bytes();
+        bytes.extend(numbers.into_iter().flat_map(f64::to_ne_bytes));
+        bytes
+    }
+
     #[test]
     fn a_binary_file_and_a_text_file_give_the_same() {
-        let mut binary = format!("{HEAD}Binary:\n").into_bytes();
-        for number in [0.0_f64, 1.5, 1e-3, -2.0] {
-            binary.extend(number.to_ne_bytes());
-        }
+        let binary = binary(HEAD, [0.0, 1.5, 1e-3, -2.0]);
         let text = format!("{HEAD}Values:\n0\t0.0\n\t1.5\n\n1\t1e-3\n\t-2.0\n\n");
         let plots = read(&binary).unwrap();
         assert_eq!(plots, read(text.as_bytes()).unwrap());
@@ -315,8 +342,12 @@ mod tests {
         assert_eq!(plots[0].signals[1].real, [1.5, -2.0]);
         assert_eq!(plots[0].signals[1].kind, "voltage");
         // Two plots in one file.
-        let both = [binary.clone(), binary.clone()].concat();
+        let both = binary.repeat(2);
         assert_eq!(read(&both).unwrap().len(), 2);
+        let (mut rest, mut remaining) = (&both[..], 7);
+        plot(&mut rest, &mut remaining).unwrap();
+        assert_eq!(remaining, 3);
+        assert!(plot(&mut rest, &mut remaining).is_err());
         // Cut short anywhere, it is an error.
         for end in [0, 10, HEAD.len() - 3, HEAD.len() + 12, binary.len() - 1] {
             assert!(read(&binary[..end]).is_err(), "{end}");
@@ -326,7 +357,10 @@ mod tests {
     #[test]
     fn complex_values_and_damaged_counts() {
         let text = "Plotname: AC Analysis\nFlags: complex\nNo. Variables: 2\nNo. Points: 1\nVariables:\n\t0\tfrequency\tfrequency grid=3\n\t1\tv(out)\tvoltage\nValues:\n0\t10.0,0.0\n\t1.0,-1.0\n";
-        let plot = &read(text.as_bytes()).unwrap()[0];
+        let (head, _) = text.split_once("Values:").unwrap();
+        let plots = read(text.as_bytes()).unwrap();
+        assert_eq!(plots, read(&binary(head, [10.0, 0.0, 1.0, -1.0])).unwrap());
+        let plot = &plots[0];
         assert_eq!(plot.signals[0].real, [10.0]);
         assert_eq!(plot.signals[0].imaginary, [] as [f64; 0]);
         assert_eq!(plot.signals[0].kind, "frequency");
@@ -336,9 +370,23 @@ mod tests {
             ("Variables: 2", "Variables: 9999999999"),
             ("Points: 1", "Points: x"),
             ("\t1\tv(out)\tvoltage", "1"),
+            ("\nVariables:", "\n"),
+            ("1.0,-1.0", "1.0,-1.0,2.0"),
+            ("10.0,0.0", "10.0\n0.0"),
         ] {
             assert!(read(text.replace(from, to).as_bytes()).is_err(), "{to}");
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_descending_sweep_reverses_each_signal() {
+        let bytes = binary(HEAD, [3.0, -1.0, 2.0, 4.0]);
+        let sweep = read(&bytes).unwrap().remove(0);
+        let passes = sweep.passes(|_| String::new());
+        assert_eq!(passes.len(), 1);
+        assert_eq!(passes[0].signals[0].real, [2.0, 3.0]);
+        assert_eq!(passes[0].signals[1].real, [4.0, -1.0]);
     }
 
     #[test]

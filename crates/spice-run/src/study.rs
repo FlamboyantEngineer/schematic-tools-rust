@@ -22,6 +22,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
+use crate::analysis::{is_scale, parts};
 use crate::deck::{Change, Deck};
 use crate::number::{self, written};
 
@@ -146,12 +147,6 @@ pub fn target(what: &str) -> Result<(String, Option<String>), Error> {
     Ok((name.to_owned(), parameter))
 }
 
-fn is_scale(word: &str) -> bool {
-    ["lin", "dec", "oct"]
-        .iter()
-        .any(|s| word.eq_ignore_ascii_case(s))
-}
-
 /// The values of a list `1k, 2.2k, 4.7k`, of a range `1k to 10k in 4` with that many values in equal steps, or of
 /// `1k to 100k in 9 log` with equal factors. SPICE's `dec 5 1k 100k`, `oct 3 1k 8k` and `lin 10 1 5` say how many points
 /// a decade, an octave or all of it has.
@@ -189,16 +184,7 @@ pub fn values(text: &str) -> Result<Vec<String>, Error> {
         _ => {}
     }
     // A list. Spaces part values only when there are no commas, for `SIN(0 1 1k), DC 5`.
-    let mut depth = 0_usize;
-    let parts = text.split(|c: char| {
-        match c {
-            '(' | '{' => depth += 1,
-            ')' | '}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        depth == 0 && matches!(c, ',' | ';')
-    });
-    let mut list: Vec<String> = parts
+    let mut list: Vec<String> = parts(text, |c| matches!(c, ',' | ';'))
         .map(|p| p.trim().to_owned())
         .filter(|p| !p.is_empty())
         .collect();
@@ -277,10 +263,12 @@ fn spaced(scale: &str, start: f64, stop: f64, step: f64) -> Result<Vec<String>, 
         .collect();
     // The end belongs to it, as in LTspice.
     let last = out.last().copied().unwrap_or(start);
-    if (last - stop).abs() > 1e-9 * stop.abs().max(start.abs()) {
+    // A descending log sweep can start many decades above its last value.
+    let scale = if per.is_some() { last } else { start };
+    if (last - stop).abs() > 1e-9 * stop.abs().max(scale.abs()) {
         out.push(stop);
     }
-    Ok(out.into_iter().map(written).collect())
+    few(out.into_iter().map(written).collect())
 }
 
 /// Every combination of the values of some sweeps, with a name such as `R1=1k, TEMP=85`. The last sweep changes fastest.
@@ -288,6 +276,9 @@ fn spaced(scale: &str, start: f64, stop: f64, step: f64) -> Result<Vec<String>, 
 /// # Errors
 /// [`Error::Change`] when there are more than `most`.
 pub fn combined(sweeps: &[Sweep], most: usize) -> Result<Vec<(String, Vec<Change>)>, Error> {
+    if sweeps.iter().any(|s| s.values.is_empty()) {
+        return Ok(Vec::new());
+    }
     let count = sweeps
         .iter()
         .try_fold(1_usize, |n, s| n.checked_mul(s.values.len()))
@@ -299,14 +290,15 @@ pub fn combined(sweeps: &[Sweep], most: usize) -> Result<Vec<(String, Vec<Change
     }
     let mut out = vec![(String::new(), Vec::new())];
     for sweep in sweeps {
-        let before = std::mem::take(&mut out);
+        let what = sweep.what();
+        let before = out;
+        out = Vec::with_capacity(before.len() * sweep.values.len());
         for (name, changes) in before {
             for value in &sweep.values {
-                let own = format!("{}={value}", sweep.what());
                 let name = if name.is_empty() {
-                    own
+                    format!("{what}={value}")
                 } else {
-                    format!("{name}, {own}")
+                    format!("{name}, {what}={value}")
                 };
                 let mut changes = changes.clone();
                 changes.push(Change {
@@ -736,6 +728,7 @@ mod tests {
             ("oct 1 1 8", &["1", "2", "4", "8"]),
             ("lin 3 1 5", &["1", "3", "5"]),
             ("SIN(0 1 1k), {a, b}", &["SIN(0 1 1k)", "{a, b}"]),
+            ("'a,b', 2", &["'a,b'", "2"]),
         ] {
             assert_eq!(values(text).unwrap(), wanted, "{text}");
         }
@@ -747,9 +740,12 @@ mod tests {
             "0 to 1 in 3 log",
             "1 to 2 in 5000",
             "dec 0 1 10",
+            "dec 999.5 1 10",
         ] {
             assert!(matches!(values(text), Err(Error::Change(_))), "{text}");
         }
+        let descending = values("dec 1 1T 2").unwrap();
+        assert_eq!(descending.last().map(String::as_str), Some("2"));
     }
 
     #[test]

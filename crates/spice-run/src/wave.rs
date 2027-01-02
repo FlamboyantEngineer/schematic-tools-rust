@@ -88,17 +88,7 @@ impl<'p> Wave<'p> {
     /// [`Error::Signal`] for a signal that the plot does not have, with those that are like it, and for text that is
     /// no expression.
     pub fn of(plot: &'p Plot, expression: &str) -> Result<Self, Error> {
-        let mut parser = Parser {
-            plot,
-            text: expression,
-            rest: expression,
-            depth: 0,
-            used: Vec::new(),
-        };
-        let value = parser.sum()?;
-        if !parser.rest.trim().is_empty() {
-            return Err(parser.fail());
-        }
+        let value = Parser::read(plot, expression, None)?;
         let points = plot.signals.first().map_or(0, |s| s.real.len());
         let real = value.real.spread(points);
         let imaginary = if value.imaginary.0.is_empty() {
@@ -119,20 +109,17 @@ impl<'p> Wave<'p> {
     /// # Errors
     /// As [`Self::of`].
     pub fn needs(plot: &'p Plot, expression: &str) -> Result<Vec<&'p str>, Error> {
-        let mut parser = Parser {
-            plot,
-            text: expression,
-            rest: expression,
-            depth: 0,
-            used: Vec::new(),
-        };
-        parser.sum()?;
-        Ok(parser.used)
+        let mut used = Vec::new();
+        Parser::read(plot, expression, Some(&mut used))?;
+        Ok(used)
     }
 
     /// The gain in dB at each point.
     pub fn decibels(&self) -> Vec<f64> {
-        self.magnitude().iter().map(|m| 20.0 * m.log10()).collect()
+        self.magnitude()
+            .into_iter()
+            .map(|m| 20.0 * m.log10())
+            .collect()
     }
 
     /// The absolute value at each point.
@@ -144,13 +131,18 @@ impl<'p> Wave<'p> {
         both.map(|(re, im)| re.hypot(*im)).collect()
     }
 
-    /// The phase in degrees at each point, without jumps of a full turn.
+    /// The phase in degrees at each point, unwrapped within each run of finite samples.
     pub fn phase(&self) -> Vec<f64> {
         let mut turns = 0.0;
         let mut last: Option<f64> = None;
         let imaginary = self.imaginary.iter().copied().chain(std::iter::repeat(0.0));
         let both = self.real.iter().zip(imaginary);
         both.map(|(re, im)| {
+            if !re.is_finite() || !im.is_finite() {
+                last = None;
+                turns = 0.0;
+                return f64::NAN;
+            }
             let angle = im.atan2(*re).to_degrees();
             if let Some(before) = last {
                 turns -= ((angle - before) / 360.0).round() * 360.0;
@@ -163,7 +155,7 @@ impl<'p> Wave<'p> {
 
     /// Whether the values are complex and over frequency, so that their size and phase count and not the real parts.
     pub fn is_response(&self) -> bool {
-        !self.imaginary.is_empty() && self.x.len() > 1
+        !self.imaginary.is_empty() && !self.x.is_empty()
     }
 
     /// The value at a place of the axis, between two points on the line between them. `None` outside of the axis.
@@ -253,13 +245,17 @@ impl<'p> Wave<'p> {
         if let ([start, .., end], true) = (ups.as_slice(), ups.len() >= 4) {
             let periods = (ups.len() - 1) as f64;
             out.frequency = Some(periods / (end - start));
-            let above = ups.iter().zip(ups.iter().skip(1)).filter_map(|(up, next)| {
-                let down = downs.iter().find(|d| *d > up && *d < next)?;
-                Some((down - up) / (next - up))
-            });
-            let above: Vec<f64> = above.collect();
-            if !above.is_empty() {
-                out.duty = Some(above.iter().sum::<f64>() / above.len() as f64);
+            let mut downs = downs.into_iter().peekable();
+            let (mut total, mut count) = (0.0, 0);
+            for [up, next] in ups.array_windows::<2>() {
+                while downs.next_if(|d| d <= up).is_some() {}
+                if let Some(down) = downs.next_if(|d| d < next) {
+                    total += (down - up) / (next - up);
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                out.duty = Some(total / f64::from(count));
             }
         }
     }
@@ -347,7 +343,6 @@ impl<'p> Wave<'p> {
             }
         };
         let unity = cross(0.0, 0..db.len(), false);
-        let phase = self.phase();
         Some(Response {
             start_db,
             peak_db,
@@ -355,7 +350,7 @@ impl<'p> Wave<'p> {
             lower_3db: cross(down, 0..top + 1, true).map(|x| 10f64.powf(x)),
             upper_3db: cross(down, top..db.len(), false).map(|x| 10f64.powf(x)),
             unity_at: unity.map(|x| 10f64.powf(x)),
-            unity_phase: unity.and_then(|x| between(&log, &phase, x)),
+            unity_phase: unity.and_then(|x| between(&log, &self.phase(), x)),
         })
     }
 }
@@ -374,23 +369,12 @@ pub fn envelope(xs: &[f64], curves: &[(&[f64], &[f64])]) -> Vec<[f64; 3]> {
     let mut ends: Vec<Option<(f64, f64)>> = vec![None; xs.len()];
     for (own, values) in curves {
         // Both axes rise, so one walk along them is enough.
-        let mut at = 0;
+        let mut after = 0;
         for (x, end) in xs.iter().zip(&mut ends) {
-            while own.get(at + 1).is_some_and(|next| next < x) {
-                at += 1;
+            while own.get(after).is_some_and(|next| next < x || next.is_nan()) {
+                after += 1;
             }
-            let pair = (own.get(at..at + 2), values.get(at..at + 2));
-            let value = match pair {
-                (Some([a, b]), Some([y, z])) if a <= x && x <= b => {
-                    if b > a {
-                        y + (z - y) * (x - a) / (b - a)
-                    } else {
-                        *y
-                    }
-                }
-                _ => continue,
-            };
-            if value.is_finite() {
+            if let Some(value) = interpolate(own, values, *x, after).filter(|v| v.is_finite()) {
                 *end = Some(end.map_or((value, value), |(low, high)| {
                     (low.min(value), high.max(value))
                 }));
@@ -421,7 +405,8 @@ pub struct Harmonics {
     pub distortion: f64,
 }
 
-/// At most `most` points that draw like all of them: of each group of neighbours the lowest and the highest stay.
+/// At most `most` points, with a minimum budget of four for the ends and both extremes. Of each group of neighbours
+/// the lowest and the highest stay.
 /// Returns their places.
 pub fn thinned(values: &[f64], most: usize) -> Vec<usize> {
     if values.len() <= most.max(4) {
@@ -436,11 +421,12 @@ pub fn thinned(values: &[f64], most: usize) -> Vec<usize> {
             let value = |i: usize| values.get(i).copied().unwrap_or(f64::NAN);
             value(*a).total_cmp(&value(*b))
         };
-        let (low, high) = (range.clone().min_by(by_value), range.max_by(by_value));
-        let mut both: Vec<usize> = low.into_iter().chain(high).collect();
-        both.sort_unstable();
-        both.dedup();
-        out.extend(both);
+        if let (Some(low), Some(high)) = (range.clone().min_by(by_value), range.max_by(by_value)) {
+            out.push(low.min(high));
+            if low != high {
+                out.push(low.max(high));
+            }
+        }
     }
     out.push(values.len() - 1);
     out
@@ -448,11 +434,17 @@ pub fn thinned(values: &[f64], most: usize) -> Vec<usize> {
 
 fn between(xs: &[f64], ys: &[f64], x: f64) -> Option<f64> {
     let after = xs.iter().position(|v| *v >= x)?;
+    interpolate(xs, ys, x, after)
+}
+
+// `after` is the first sample at or beyond x. An exact sample needs no finite neighbours.
+fn interpolate(xs: &[f64], ys: &[f64], x: f64, after: usize) -> Option<f64> {
     let (end, y) = (*xs.get(after)?, *ys.get(after)?);
-    if end.total_cmp(&x).is_eq() || after == 0 {
-        return (end.total_cmp(&x).is_eq()).then_some(y);
+    if end.partial_cmp(&x)?.is_eq() {
+        return Some(y);
     }
-    let (start, before) = (*xs.get(after - 1)?, *ys.get(after - 1)?);
+    let previous = after.checked_sub(1)?;
+    let (start, before) = (*xs.get(previous)?, *ys.get(previous)?);
     Some(before + (y - before) * (x - start) / (end - start))
 }
 
@@ -507,6 +499,7 @@ impl Values {
     }
 }
 
+#[derive(Default)]
 struct Term {
     real: Values,
     imaginary: Values,
@@ -524,10 +517,14 @@ impl Term {
         let is_complex = !self.imaginary.0.is_empty() || !other.imaginary.0.is_empty();
         let at = |t: &Self, i| [t.real.get(i), t.imaginary.get(i)];
         let all = (0..points).map(|i| each(at(self, i), at(other, i)));
-        let (real, imaginary): (Vec<f64>, Vec<f64>) = all.map(|[re, im]| (re, im)).unzip();
+        let (real, imaginary) = if is_complex {
+            all.map(|[re, im]| (re, im)).unzip()
+        } else {
+            (all.map(|[re, _]| re).collect(), Vec::new())
+        };
         Self {
             real: Values(real),
-            imaginary: Values(if is_complex { imaginary } else { Vec::new() }),
+            imaginary: Values(imaginary),
             unit,
         }
     }
@@ -538,10 +535,30 @@ struct Parser<'p, 't> {
     text: &'t str,
     rest: &'t str,
     depth: u32,
-    used: Vec<&'p str>,
+    used: Option<&'t mut Vec<&'p str>>,
 }
 
-impl<'p> Parser<'p, '_> {
+impl<'p, 't> Parser<'p, 't> {
+    fn read(
+        plot: &'p Plot,
+        text: &'t str,
+        used: Option<&'t mut Vec<&'p str>>,
+    ) -> Result<Term, Error> {
+        let mut parser = Self {
+            plot,
+            text,
+            rest: text,
+            depth: 0,
+            used,
+        };
+        let value = parser.sum()?;
+        if parser.rest.trim().is_empty() {
+            Ok(value)
+        } else {
+            Err(parser.fail())
+        }
+    }
+
     fn fail(&self) -> Error {
         Error::Signal(format!("{:?} is no signal or expression", self.text))
     }
@@ -682,7 +699,11 @@ impl<'p> Parser<'p, '_> {
     }
 
     fn term(&mut self, signal: &'p Signal) -> Term {
-        self.used.push(&signal.name);
+        if let Some(used) = &mut self.used {
+            // Keeping signals for a sweep only needs their names, even for a million-point plot.
+            used.push(&signal.name);
+            return Term::default();
+        }
         Term {
             real: Values(signal.real.clone()),
             imaginary: Values(signal.imaginary.clone()),
@@ -831,6 +852,20 @@ mod tests {
         (a - b).abs() <= 1e-3 * b.abs().max(1e-12)
     }
 
+    #[test]
+    fn phase_starts_again_after_a_missing_sample() {
+        let wave = Wave {
+            x: &[1.0, 2.0, 3.0, 4.0, 5.0],
+            real: vec![-1.0, -1.0, f64::NAN, -1.0, -1.0],
+            imaginary: vec![1.0, -1.0, 0.0, -1.0, 1.0],
+            unit: "V",
+        };
+        let phase = wave.phase();
+        assert!(near(phase[0], 135.0) && near(phase[1], 225.0));
+        assert!(phase[2].is_nan());
+        assert!(near(phase[3], -135.0) && near(phase[4], -225.0));
+    }
+
     /// Ten periods of 1 kHz, 1 V about an offset of 2 V, and a square wave with a quarter high.
     fn over_time() -> Plot {
         let time: Vec<f64> = (0..=10_000).map(|i| f64::from(i) * 1e-6).collect();
@@ -894,7 +929,8 @@ mod tests {
             "{why}"
         );
         for wrong in ["", "v(", "1 +", "2 2", "v(/a+b))", &"(".repeat(5000), "ä"] {
-            assert!(first(wrong).is_err(), "{wrong:.20}");
+            let error = first(wrong).unwrap_err();
+            assert_eq!(Wave::needs(&plot, wrong).unwrap_err(), error, "{wrong:.20}");
         }
         assert_eq!(Wave::of(&plot, "3").unwrap().real.len(), 10_001);
     }
@@ -928,6 +964,7 @@ mod tests {
         assert_eq!(got.lower_3db, None);
         // A ratio of two signals is a gain too.
         let ratio = Wave::of(&plot, "v(out) / v(out)").unwrap();
+        assert!(ratio.part(1e3, 1e3).is_response());
         assert!(near(ratio.magnitude()[300], 1.0) && ratio.phase()[300].abs() < 1e-9);
     }
 
@@ -1008,6 +1045,14 @@ mod tests {
                 [3.0, 3.0, 3.0]
             ]
         );
+    }
+
+    #[test]
+    fn exact_samples_need_no_neighbours_in_a_band() {
+        let x = [-1.0, 0.0, 0.5, 1.0, 2.0, 3.0];
+        let values = [4.0, f64::NAN, 8.0];
+        let found = envelope(&x, &[(&[-0.0, 1.0, 2.0], &values), (&[1.0], &[6.0])]);
+        assert_eq!(found, [[0.0, 4.0, 4.0], [1.0, 6.0, 6.0], [2.0, 8.0, 8.0]]);
     }
 
     #[test]

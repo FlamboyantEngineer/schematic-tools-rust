@@ -3,6 +3,7 @@
 //! An [`Element`] says what a part is in both programs, what its parameters are called there and what they mean.
 //! The values are texts: `10k`, `{R}` or an expression.
 
+use ecad_model::schematic::{simulation_pairs, write_simulation_word};
 use serde::Serialize;
 
 use crate::analysis::words;
@@ -948,23 +949,23 @@ impl Element {
     ) -> Vec<(&'static str, Option<String>)> {
         let values = values.iter().map(|(k, v)| (*k, v));
         let others = others.iter().map(|(k, v)| (k.as_str(), v));
-        let pairs = values.chain(others).map(|(key, value)| {
-            let is_plain = value
-                .chars()
-                .all(|c| !c.is_whitespace() && !matches!(c, '"' | '=' | '\\' | '\''));
-            if is_plain && !value.is_empty() && !self.takes_text(key) {
-                format!("{key}={value}")
-            } else {
-                format!("{key}=\"{}\"", value.replace('"', ""))
+        let mut pairs = String::new();
+        for (key, value) in values.chain(others) {
+            if !pairs.is_empty() {
+                pairs.push(' ');
             }
-        });
+            write_simulation_word(&mut pairs, key, false);
+            pairs.push('=');
+            let quote = self.takes_text(key) || value.contains(['\\', '\'']);
+            write_simulation_word(&mut pairs, value, quote);
+        }
         vec![
             ("Sim.Device", Some(self.device.to_owned())),
             (
                 "Sim.Type",
                 (!self.kind.is_empty()).then(|| self.kind.to_owned()),
             ),
-            ("Sim.Params", Some(pairs.collect::<Vec<_>>().join(" "))),
+            ("Sim.Params", Some(pairs)),
         ]
     }
 
@@ -1062,22 +1063,9 @@ fn behind(values: &[(&'static str, String)], others: &[(String, String)]) -> Str
 
 /// The values of a `Sim.Params` field: `dc=0 ampl=1 pwl="0 0 1m 1"`.
 pub fn read_params(text: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut rest = text.trim_start();
-    while let Some((key, after)) = rest.split_once('=') {
-        // A word without a value stands alone.
-        let key = key.split_whitespace().next_back().unwrap_or_default();
-        let after = after.trim_start();
-        let (value, next) = match after.strip_prefix('"') {
-            Some(quoted) => quoted.split_once('"').unwrap_or((quoted, "")),
-            None => after.split_once(char::is_whitespace).unwrap_or((after, "")),
-        };
-        if !key.is_empty() {
-            out.push((key.to_owned(), value.to_owned()));
-        }
-        rest = next.trim_start();
-    }
-    out
+    let mut pairs = simulation_pairs(text);
+    pairs.retain(|(key, _)| !key.is_empty());
+    pairs
 }
 
 #[cfg(test)]
@@ -1168,10 +1156,24 @@ mod tests {
 
     #[test]
     fn params_are_read_back() {
-        let read = read_params("dc=0 ampl = 1 pwl=\"0 0 1m 1\" last");
-        let read: Vec<(&str, &str)> = read.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        assert_eq!(read, [("dc", "0"), ("ampl", "1"), ("pwl", "0 0 1m 1")]);
-        assert_eq!(read_params("no values"), Vec::new());
+        let read = read_params(r#"dc=0 ampl = 1 pwl="0 0 1m 1" "a=b"="out \"A\"" last"#);
+        let expected = [
+            ("dc", "0"),
+            ("ampl", "1"),
+            ("pwl", "0 0 1m 1"),
+            ("a=b", "out \"A\""),
+        ];
+        assert_eq!(read, expected.map(|(k, v)| (k.to_owned(), v.to_owned())));
+        assert_eq!(read_params("=3 no values"), Vec::new());
+    }
+
+    #[test]
+    fn unknown_parameters_keep_quotes_and_backslashes_through_an_edit() {
+        let others = [("a=b".to_owned(), "out \"A\"\\".to_owned())];
+        let source = by_id("voltage-dc").unwrap();
+        let fields = source.kicad_fields([("dc", "3")], &others).unwrap();
+        let params = read_params(fields[2].1.as_deref().unwrap());
+        assert_eq!(params[1..], others);
     }
 
     #[test]

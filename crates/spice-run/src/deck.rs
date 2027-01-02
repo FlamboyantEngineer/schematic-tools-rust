@@ -149,6 +149,38 @@ impl Deck {
         Ok(deck)
     }
 
+    /// Add the option lines of a workbook to the parsed circuit, each at most once.
+    /// Other commands, including the workbook's own selection of signals, are ignored.
+    ///
+    /// # Errors
+    /// [`Error::Unsafe`] for an option that would also be refused by [`Self::read`].
+    pub fn add_options(&mut self, lines: &[&str]) -> Result<(), Error> {
+        let options: Vec<_> = joined(&lines.join("\n"))
+            .into_iter()
+            .filter(|line| matches!(first_word(line).as_str(), ".opt" | ".option" | ".options"))
+            .collect();
+        if options.is_empty() {
+            return Ok(());
+        }
+        let mut missing = HashSet::new();
+        for line in &options {
+            refuse_programs(line, "the workbook")?;
+            missing.insert(line.as_str());
+        }
+        for line in &self.lines {
+            if line.starts_with('.') {
+                missing.remove(line.as_str());
+            }
+        }
+        self.lines.extend(
+            options
+                .iter()
+                .filter(|line| missing.remove(line.as_str()))
+                .cloned(),
+        );
+        Ok(())
+    }
+
     /// KiCad 11 writes the source that measures the current of a switch without its name, and loses its nets.
     fn check_switches(&self) -> Result<(), Error> {
         // A switch inside a model can use a local source that elements() cannot see.
@@ -1026,6 +1058,37 @@ R9 a b 1
             })
         };
         Deck::read(text, "lib", &mut files)
+    }
+
+    #[test]
+    fn workbook_options_follow_the_parsed_circuit_once() {
+        let mut deck =
+            deck("* .opt seed=1\n.option reltol=0.01\n.end ; done\n.opt ignored").unwrap();
+        let options = [
+            ".opt seed=1",
+            ".option reltol=0.01",
+            ".OPTIONS method=gear ; a note",
+            "+ maxord=2",
+            ".save x",
+            ".opt seed=1",
+        ];
+        deck.add_options(&options).unwrap();
+        deck.add_options(&options).unwrap();
+        assert_eq!(
+            deck.lines,
+            [
+                ".option reltol=0.01",
+                ".opt seed=1",
+                ".OPTIONS method=gear maxord=2"
+            ]
+        );
+
+        let before = deck.clone();
+        assert!(matches!(
+            deck.add_options(&[".option new", ".opt d_process"]),
+            Err(Error::Unsafe(_))
+        ));
+        assert_eq!(deck, before);
     }
 
     #[test]
