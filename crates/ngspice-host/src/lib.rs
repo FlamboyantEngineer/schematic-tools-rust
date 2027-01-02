@@ -95,8 +95,10 @@ pub fn run(library: &Path, commands: &str) -> Result<(), String> {
         let command = loaded
             .get::<RunCommand>(b"ngSpice_Command\0")
             .map_err(missing)?;
-        (init, command)
+        (*init, *command)
     };
+    // Once started, ngspice owns threads until process exit, even if a subsequent command fails.
+    let _stays = std::mem::ManuallyDrop::new(loaded);
     // SAFETY: the callbacks are functions that live as long as the program, and the others may be left out.
     let started = unsafe {
         init(
@@ -115,15 +117,11 @@ pub fn run(library: &Path, commands: &str) -> Result<(), String> {
     let models = code_models(library);
     for line in models.iter().map(String::as_str).chain(commands.lines()) {
         let line = CString::new(line).map_err(|_| "a command has a zero in it".to_owned())?;
-        // ngspice may write into the text, so it gets one of its own.
-        let text = line.into_raw();
-        // SAFETY: `text` is a string that ends with a zero, and ngspice keeps no pointer to it.
-        unsafe { command(text) };
-        // SAFETY: the pointer is from `into_raw` above, and ngspice does not change the length of the text.
-        drop(unsafe { CString::from_raw(text) });
+        // A vector keeps the allocation length even if ngspice shortens the command.
+        let mut text = line.into_bytes_with_nul();
+        // SAFETY: the buffer is writable and zero-terminated, and ngspice keeps no pointer to it.
+        unsafe { command(text.as_mut_ptr().cast()) };
     }
-    // The library takes its own threads down when the process ends, not before.
-    let _stays = std::mem::ManuallyDrop::new(loaded);
     Ok(())
 }
 

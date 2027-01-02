@@ -113,10 +113,6 @@ impl Analysis {
     /// Why a range of frequencies makes no sense. ngspice runs another one then, gives nothing or crashes.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn wrong_range(&self) -> Option<String> {
-        let is_scale = |w: &&str| {
-            let mut all = ["dec", "oct", "lin"].iter();
-            all.any(|s| w.eq_ignore_ascii_case(s))
-        };
         let mut range = self.arguments().skip_while(|w| !is_scale(w)).skip(2);
         let (first, last) = (range.next()?, range.next()?);
         if number::parse(last)? >= number::parse(first)? {
@@ -188,8 +184,18 @@ impl std::str::FromStr for Analysis {
     }
 }
 
+pub(crate) fn is_scale(word: &str) -> bool {
+    ["lin", "dec", "oct"]
+        .iter()
+        .any(|s| word.eq_ignore_ascii_case(s))
+}
+
 /// Words at the spaces that are outside of brackets and quotes: `v(a, b)`, `{2 * t}` and `'2 * t'` are one each.
 pub(crate) fn words(text: &str) -> impl Iterator<Item = &str> {
+    parts(text, char::is_whitespace)
+}
+
+pub(crate) fn parts(text: &str, separator: impl Fn(char) -> bool) -> impl Iterator<Item = &str> {
     let mut depth = 0_usize;
     // A single quote begins nothing.
     let has_pairs = text.matches('\'').count().is_multiple_of(2);
@@ -206,7 +212,7 @@ pub(crate) fn words(text: &str) -> impl Iterator<Item = &str> {
             ')' | '}' => depth = depth.saturating_sub(1),
             _ => {}
         }
-        c.is_whitespace() && depth == 0
+        depth == 0 && separator(c)
     })
     .filter(|w| !w.is_empty())
 }

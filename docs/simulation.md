@@ -85,6 +85,10 @@ total harmonic distortion. `envelope` has the lowest and the highest of several 
 
 ## Elements
 
+The field reader and the symbol editor share the rules for `Sim.Pins` and `Sim.Params` with KiCad
+Tools. Spaces around `=` are optional. A double-quoted name or value can contain spaces, equals
+signs and escaped quotes. Editing a pin preserves unrelated entries.
+
 `element` lists sources and basic elements with the names of their parameters in KiCad (`Sim.Params`) and in Altium (the
 parameters of a `SIM` model). KiCad writes the parameters of a source in order and leaves out those that are missing, which
 moves the others to a wrong place: `y1=0 y2=5 per=1m` becomes `PULSE( 0 5 1m )`, a delay of 1 ms. `Element::complete`
