@@ -145,9 +145,11 @@ impl Engine {
         if let Some(why) = analyses.iter().find_map(Analysis::wrong_range) {
             return Err(Error::Analysis(why));
         }
-        for analysis in analyses {
-            deck.line_for(analysis)?;
-        }
+        // Source and node names are the same in all variants.
+        let analyses = analyses
+            .iter()
+            .map(|a| deck.line_for(a).map(|line| (a, line)))
+            .collect::<Result<Vec<_>, _>>()?;
         if job.variants.len() > MOST_VARIANTS {
             return Err(Error::Change(format!(
                 "there are more than {MOST_VARIANTS} variants"
@@ -160,10 +162,8 @@ impl Engine {
             &job.variants
         };
         // A change that does not fit ends it before anything is started.
-        if let Some(analysis) = analyses.first() {
-            for changes in variants {
-                deck.text(analysis, changes, Probes::default())?;
-            }
+        for changes in variants {
+            drop(deck.changed_lines(changes)?);
         }
         let batches: Vec<(usize, &[Vec<Change>])> = variants
             .chunks(BATCH)
@@ -189,7 +189,7 @@ impl Engine {
                             batches.get(shared.next.fetch_add(1, Ordering::Relaxed))
                     {
                         let left = job.limit.saturating_sub(start.elapsed());
-                        let runs = self.batch(deck, job, analyses, (*first, batch), left, &shared);
+                        let runs = self.batch(deck, job, &analyses, (*first, batch), left, &shared);
                         // The others would work for nothing.
                         shared.halt.fetch_or(runs.is_err(), Ordering::Relaxed);
                         shared.done.fetch_add(batch.len(), Ordering::Relaxed);
@@ -229,7 +229,7 @@ impl Engine {
         &self,
         deck: &Deck,
         job: &Job,
-        analyses: &[Analysis],
+        analyses: &[(&Analysis, String)],
         (first, variants): (usize, &[Vec<Change>]),
         limit: Duration,
         shared: &Shared,
@@ -252,12 +252,11 @@ impl Engine {
         let mut scripts = Vec::new();
         let mut runs = Vec::new();
         for (variant, changes) in variants.iter().enumerate() {
-            for analysis in analyses {
+            let lines = deck.changed_lines(changes)?;
+            for (analysis, command) in analyses {
                 let i = runs.len();
-                write(
-                    &format!("{i}.cir"),
-                    &deck.text(analysis, changes, job.probes)?,
-                )?;
+                let text = deck.render(&lines, analysis.kind(), command, job.probes);
+                write(&format!("{i}.cir"), &text)?;
                 let mut script = Vec::new();
                 script.extend([
                     format!("echo {MARK} {i}"),
@@ -271,7 +270,7 @@ impl Engine {
                 script.extend(["destroy all".into(), "remcirc".into()]);
                 scripts.push(script);
                 let advice = deck.advice(analysis, changes, job.compatibility);
-                runs.push((first + variant, analysis, advice));
+                runs.push((first + variant, *analysis, advice));
             }
         }
         let stop = || shared.halt.load(Ordering::Relaxed);

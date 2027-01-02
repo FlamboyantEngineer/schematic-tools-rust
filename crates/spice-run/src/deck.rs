@@ -1,5 +1,6 @@
 //! A netlist made ready to run: what it asks for, what it must not do, and changes to its values.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use ecad_model::Diagnostic;
@@ -233,7 +234,16 @@ impl Deck {
         let lines = outside(&self.lines).filter_map(|i| self.lines.get(i));
         let lines = lines.filter(|l| l.starts_with(|c: char| c.is_ascii_alphabetic()));
         lines
-            .flat_map(|l| l.split_whitespace().skip(1))
+            .flat_map(|line| {
+                // A value or source option can look like a node. Only limit cards with a fixed
+                // terminal count here: a subcircuit, for example, can have any number of pins.
+                let count = match line.as_bytes().first().map(u8::to_ascii_uppercase) {
+                    Some(b'K') => 0,
+                    Some(b'R' | b'C' | b'L' | b'V' | b'I' | b'B' | b'W') => 2,
+                    _ => usize::MAX,
+                };
+                line.split_whitespace().skip(1).take(count)
+            })
             .find(|word| folded(word) == wanted)
     }
 
@@ -312,24 +322,27 @@ impl Deck {
 
     /// The function of time, such as `SIN`, that a source follows in a transient. Its DC value has no effect there.
     pub fn time_function(&self, name: &str) -> Option<&'static str> {
-        let line = self.lines.get(self.line_of(name)?)?;
-        let words = placed(line);
-        let mut behind = words.iter().skip(3).filter(|_| is_source(line));
-        behind.find_map(|(_, word)| {
+        self.timed_source(name).map(|(_, function)| function)
+    }
+
+    fn timed_source(&self, name: &str) -> Option<(&str, &'static str)> {
+        let line = self
+            .lines
+            .get(self.line_of(name)?)
+            .filter(|l| is_source(l))?;
+        let function = source_options(line).find_map(|word| {
             let word = word.split('(').next()?.trim();
             TIME_FUNCTIONS
                 .into_iter()
                 .find(|f| word.eq_ignore_ascii_case(f))
-        })
+        })?;
+        Some((line, function))
     }
 
     /// Why a source takes nothing from a new DC value in a transient, and what to change instead.
     pub fn without_dc(&self, name: &str) -> Option<String> {
-        let function = self.time_function(name)?;
-        let line = self.lines.get(self.line_of(name)?)?;
-        let known = element::all().find(|e| {
-            line.to_ascii_uppercase().starts_with(e.device) && e.kind.eq_ignore_ascii_case(function)
-        });
+        let (line, function) = self.timed_source(name)?;
+        let known = element::of_kicad(line.get(..1)?, function);
         let keys = known.into_iter().flat_map(|e| e.parameters);
         let keys = keys.map(|p| p.key).filter(|k| {
             !matches!(*k, "dc" | "ac" | "ph" | "pwl") && place_in_source(line, k).is_some()
@@ -349,8 +362,7 @@ impl Deck {
     /// function of time.
     #[cfg(any(test, not(target_family = "wasm")))]
     fn only_in_transient(&self, name: &str, parameter: &str) -> Option<String> {
-        let function = self.time_function(name)?;
-        let line = self.lines.get(self.line_of(name)?)?;
+        let (line, function) = self.timed_source(name)?;
         let is = |key: &str| parameter.eq_ignore_ascii_case(key);
         if ["dc", "ac", "ph"].into_iter().any(is) {
             return None;
@@ -622,12 +634,30 @@ impl Deck {
         changes: &[Change],
         probes: Probes,
     ) -> Result<String, Error> {
-        let mut lines = self.lines.clone();
+        let lines = self.changed_lines(changes)?;
+        let command = self.line_for(analysis)?;
+        Ok(self.render(&lines, analysis.kind(), &command, probes))
+    }
+
+    /// Analyses of one variant share the same changes. An unchanged variant borrows the original.
+    pub(crate) fn changed_lines(&self, changes: &[Change]) -> Result<Cow<'_, [String]>, Error> {
+        let mut lines = Cow::Borrowed(self.lines.as_slice());
         for change in changes {
-            self.change(&mut lines, change)?;
+            self.change(lines.to_mut(), change)?;
         }
-        if analysis.kind() == Kind::Distortion {
-            self.give_tones(&mut lines);
+        Ok(lines)
+    }
+
+    pub(crate) fn render(
+        &self,
+        lines: &[String],
+        kind: Kind,
+        command: &str,
+        probes: Probes,
+    ) -> String {
+        let mut lines = Cow::Borrowed(lines);
+        if kind == Kind::Distortion {
+            self.give_tones(lines.to_mut());
         }
         // The first line is the title. A file whose first line is `*ng_script` would be run as commands.
         let mut out = String::from(".title PCB simulation\n");
@@ -644,16 +674,14 @@ impl Deck {
         }
         // KiCad asks for the powers that its workbook plots. ngspice stops when it is asked twice.
         own.retain(|o| !lines.iter().any(|l| l.trim().eq_ignore_ascii_case(o)));
-        for line in lines
-            .into_iter()
-            .chain(own)
-            .chain([".save all".to_owned(), self.line_for(analysis)?])
-        {
-            out.push_str(&line);
+        for line in lines.iter().chain(&own) {
+            out.push_str(line);
             out.push('\n');
         }
-        out.push_str(".end\n");
-        Ok(out)
+        out.push_str(".save all\n");
+        out.push_str(command);
+        out.push_str("\n.end\n");
+        out
     }
 
     /// How many sources are ports for S-parameters.
@@ -661,8 +689,10 @@ impl Deck {
     pub(crate) fn ports(&self) -> usize {
         let lines = outside(&self.lines).filter_map(|i| self.lines.get(i));
         let is_port = |line: &&String| {
-            let mut words = line.split(|c: char| c.is_whitespace() || c == '=');
-            is_source(line) && words.any(|w| w.eq_ignore_ascii_case("portnum"))
+            is_source(line)
+                && source_options(line)
+                    .flat_map(|w| w.split('='))
+                    .any(|w| w.eq_ignore_ascii_case("portnum"))
         };
         lines.filter(is_port).count()
     }
@@ -670,22 +700,26 @@ impl Deck {
     /// Distortion needs to know which sources have its tones, which schematics have no word for. Without any the small signals
     /// of `.ac` are the first tone.
     fn give_tones(&self, lines: &mut [String]) {
-        let has = |line: &str, word: &str| {
-            let mut words = line.split_whitespace();
-            words.any(|w| w.eq_ignore_ascii_case(word))
-        };
         let sources = || outside(&self.lines);
-        if sources().any(|i| lines.get(i).is_some_and(|l| has(l, "distof1"))) {
+        let has_tone = |line: &String| {
+            is_source(line) && source_options(line).any(|w| w.eq_ignore_ascii_case("distof1"))
+        };
+        if sources().any(|i| lines.get(i).is_some_and(has_tone)) {
             return;
         }
         for i in sources() {
-            if let Some(line) = lines.get_mut(i).filter(|l| is_source(l) && has(l, "ac")) {
-                let words = line.split_whitespace();
-                let mut words = words.skip_while(|w| !w.eq_ignore_ascii_case("ac"));
-                let size = words.nth(1).filter(|w| number::parse(w).is_some());
-                let tone = format!(" distof1 {}", size.unwrap_or("1"));
-                line.push_str(&tone);
-            }
+            let Some(line) = lines.get_mut(i).filter(|l| is_source(l)) else {
+                continue;
+            };
+            let size = {
+                let mut options = source_options(line);
+                if !options.any(|w| w.eq_ignore_ascii_case("ac")) {
+                    continue;
+                }
+                options.next().filter(|w| number::parse(w).is_some())
+            };
+            let tone = format!(" distof1 {}", size.unwrap_or("1"));
+            line.push_str(&tone);
         }
     }
 
@@ -972,6 +1006,11 @@ fn is_source(line: &str) -> bool {
     line.starts_with(['V', 'v', 'I', 'i'])
 }
 
+/// A node can itself be named AC, DC, or any other keyword of the source.
+fn source_options(line: &str) -> impl Iterator<Item = &str> {
+    words(line).skip(3)
+}
+
 /// A number or an expression in braces or quotes.
 fn is_plain(text: &str) -> bool {
     number::parse(text).is_some() || text.starts_with(['{', '\''])
@@ -1034,8 +1073,7 @@ fn place_in_source(line: &str, parameter: &str) -> Option<std::ops::Range<usize>
     let mut words = all.iter().skip(3);
     for known in ["dc", "ac"] {
         if parameter.eq_ignore_ascii_case(known) {
-            let behind = all
-                .iter()
+            let behind = words
                 .skip_while(|(_, w)| !w.eq_ignore_ascii_case(known))
                 .nth(1);
             let bare = all.get(3).filter(|(_, w)| known == "dc" && is_plain(w));
@@ -1047,11 +1085,7 @@ fn place_in_source(line: &str, parameter: &str) -> Option<std::ops::Range<usize>
     }
     let (at, word) = words.find(|(_, w)| w.contains('(') && w.ends_with(')'))?;
     let (function, inner) = word.split_once('(')?;
-    let of = |e: &&element::Element| {
-        line.to_ascii_uppercase().starts_with(e.device)
-            && e.kind.eq_ignore_ascii_case(function.trim())
-    };
-    let parameters = element::all().find(of)?.parameters;
+    let parameters = element::of_kicad(line.get(..1)?, function)?.parameters;
     let index = parameters
         .iter()
         .position(|p| p.key.eq_ignore_ascii_case(parameter))?;
@@ -1251,9 +1285,9 @@ R9 a b 1
             let analysis = line.parse().unwrap();
             deck.text(&analysis, &[], Probes::default()).unwrap()
         };
-        let plain = "V1 a 0 DC 1 AC 0.5\nV2 b 0 5\nR1 a b 1";
+        let plain = "V1 ac 0 DC 1 AC 0.5\nV2 AC 0 5\nR1 ac b 1";
         let asked = text(plain, ".disto dec 2 10 1k");
-        assert!(asked.contains("AC 0.5 distof1 0.5\nV2 b 0 5\n"), "{asked}");
+        assert!(asked.contains("AC 0.5 distof1 0.5\nV2 AC 0 5\n"), "{asked}");
         assert!(!text(plain, ".ac dec 2 10 1k").contains("distof1"));
         let own = "V1 a 0 AC 1 distof1 2\nV2 b 0 AC 1";
         assert!(text(own, ".disto dec 2 10 1k").contains("AC 1\n"));
@@ -1261,7 +1295,7 @@ R9 a b 1
 
     #[test]
     fn the_ports_of_a_circuit_are_counted() {
-        let netlist = "V1 a 0 DC 0 AC 1 portnum 1 z0 50\nV2 b 0 DC 0 PORTNUM=2\nV3 c 0 1\nR1 a b 1\n.subckt s x\nV9 x 0 0 portnum 3\n.ends";
+        let netlist = "V1 a 0 DC 0 AC 1 portnum 1 z0 50\nV2 b 0 DC 0 PORTNUM=2\nV3 portnum 0 1\nR1 a b 1\n.subckt s x\nV9 x 0 0 portnum 3\n.ends";
         assert_eq!(deck(netlist).unwrap().ports(), 2);
     }
 
@@ -1438,6 +1472,25 @@ R9 a b 1
     }
 
     #[test]
+    fn source_changes_keep_nodes_named_after_options() {
+        let deck = deck("V1 DC 0 DC 2 SIN(0 1 1k)\nI1 ac 0 AC 3\nV2 dc 0 4").unwrap();
+        assert_eq!(deck.value("V1", Some("dc")), Some("2"));
+        assert_eq!(deck.value("I1", Some("ac")), Some("3"));
+        let changes = [
+            change("V1", None, "5"),
+            change("I1", Some("ac"), "6"),
+            change("V2", Some("DC"), "7"),
+        ];
+        let text = deck
+            .text(&".op".parse().unwrap(), &changes, Probes::default())
+            .unwrap();
+        assert!(
+            text.contains("V1 DC 0 DC 5 SIN(0 1 1k)\nI1 ac 0 AC 6\nV2 dc 0 7\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn a_change_of_the_temperature_leaves_the_others_at_their_parts() {
         let deck = deck(".temp 50\nV1 in 0 10\nR1 in out 1k\nR2 out 0 1k").unwrap();
         let changes = [change("TEMP", None, "25"), change("R1", None, "3k")];
@@ -1502,6 +1555,7 @@ R9 a b 1
         }
         for c in [
             change("V(/out)", None, "1"),
+            change("V(1k)", None, "1"),
             change("V(/in)", None, "SIN(0 1 1k)"),
             change("V(/in)", Some("ic"), "1"),
             change("V(/in,0)", None, "1"),
@@ -1561,7 +1615,7 @@ R9 a b 1
     #[test]
     fn an_analysis_names_the_nets_and_sources_of_the_netlist() {
         let deck = deck(
-            "VBT1 /in 0 1\nR1 /in Net-_C1-Pad1_ 1k\nR2 Net-_C1-Pad1_ 0 1k\nXU1 /in 0 amp\nV1 /b 0 1",
+            "VBT1 /in 0 1\nR1 /in Net-_C1-Pad1_ 1k\nR2 Net-_C1-Pad1_ 0 1k\nXU1 /in 0 amp\nV1 /b 0 1\nR3 2 0 10",
         )
         .unwrap();
         let line = |text: &str| {
@@ -1572,6 +1626,7 @@ R9 a b 1
             (".tf V(net-(C1-Pad1)) BT1", ".tf v(Net-_C1-Pad1_) VBT1"),
             (".sens v(Net-(C1-Pad1), /IN)", ".sens v(Net-_C1-Pad1_,/in)"),
             (".tf i(BT1) V1", ".tf i(VBT1) V1"),
+            (".tf v(2) V1", ".tf v(2) V1"),
             (
                 ".noise v(/in,0) bt1 dec 10 1 1k",
                 ".noise v(/in,0) VBT1 dec 10 1 1k",
@@ -1590,6 +1645,8 @@ R9 a b 1
         }
         for (asked, says) in [
             (".tf v(/typo) V1", "no net /typo"),
+            (".tf v(1k) V1", "no net 1k"),
+            (".sens v(1)", "no net 1"),
             (".tf v(/in) V9", "no source V9"),
             (".tf v(/in) R1", "no source R1"),
             (".pz /in 0 /typo 0 vol pz", "no net /typo"),
