@@ -221,3 +221,40 @@ fn a_caller_can_tell_the_errors_apart() {
         Error::Encrypted { line: 1 }
     );
 }
+
+#[test]
+fn a_new_pin_beside_a_body_off_the_grid_still_meets_a_wire() {
+    const WIRES: i64 = 1_270_000;
+    let mut symbol = diode();
+    let on_grid =
+        |p: &ecad_model::schematic::Pin| p.position.x % WIRES == 0 && p.position.y % WIRES == 0;
+    assert!(symbol.pins.iter().all(on_grid));
+    for graphic in &mut symbol.graphics {
+        if let ecad_model::geometry::Shape::Rect { min, max, .. } = &mut graphic.shape {
+            (min.y, max.y) = (min.y.min(max.y) - 635_000, min.y.max(max.y) + 300_000);
+        }
+    }
+    for side in ["top", "bottom"] {
+        let pad =
+            json!({"add_pins": [{"number": "3", "name": "EP", "kind": "passive", "side": side}]});
+        let (after, _) = apply(&symbol, &edit(pad)).unwrap();
+        let pin = after.pins.iter().find(|p| p.number == "3").unwrap();
+        assert!(on_grid(pin), "{side}: {:?}", pin.position);
+        // It still ends on the body.
+        let edges = after.graphics.iter().filter_map(|g| match &g.shape {
+            ecad_model::geometry::Shape::Rect { min, max, .. } => Some([min.y, max.y]),
+            _ => None,
+        });
+        let inner = pin.position.y
+            + if side == "top" {
+                -pin.length
+            } else {
+                pin.length
+            };
+        assert!(edges.flatten().any(|y| y == inner), "{side}: {inner}");
+        // A body that grows takes the others along by whole steps.
+        let more = json!({"add_pins": (4..12).map(|i| json!({"number": i.to_string(), "kind": "passive", "side": "left"})).collect::<Vec<_>>()});
+        let (grown, _) = apply(&after, &edit(more)).unwrap();
+        assert!(grown.pins.iter().all(on_grid), "{side}: {:?}", grown.pins);
+    }
+}

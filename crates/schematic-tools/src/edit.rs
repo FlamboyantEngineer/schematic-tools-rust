@@ -323,6 +323,9 @@ fn rhythm(pins: &[Pin], to: Edge) -> Coord {
     gaps.min().unwrap_or(GRID)
 }
 
+/// The grid on which both tools place wires at first, 50 mil.
+const WIRES: Coord = GRID / 2;
+
 /// The next free place on a side of a unit, one step after the last pin there, and the wire end's
 /// length to the body.
 fn free_place(pins: &[Pin], graphics: &mut [SchGraphic], to: Edge) -> Option<(Point, Coord)> {
@@ -350,6 +353,22 @@ fn free_place(pins: &[Pin], graphics: &mut [SchGraphic], to: Edge) -> Option<(Po
             .map(|p| p.position)
     };
     let grid = |v: Coord| (v as f64 / GRID as f64).round() as Coord * GRID;
+    // The edge of the body can lie beside the grid where a wire reaches the other pins: the new one gets longer then.
+    let is_on = |p: &Pin| [p.position.x, p.position.y].iter().all(|v| v % WIRES == 0);
+    let extra = |end: Coord, outward: Coord| {
+        if pins.iter().all(is_on) {
+            (-end * outward).rem_euclid(WIRES)
+        } else {
+            0
+        }
+    };
+    let length = length
+        + match to {
+            Edge::Left => extra(low.x - length, -1),
+            Edge::Right => extra(high.x + length, 1),
+            Edge::Top => extra(high.y + length, 1),
+            Edge::Bottom => extra(low.y - length, -1),
+        };
     let at = match to {
         Edge::Left | Edge::Right => {
             let other = if to == Edge::Left {
@@ -412,10 +431,15 @@ fn grow(units: &mut [Unit<'_>], fields: &mut [Field], k: usize, pin: &Pin) {
     };
     let (low, high) = (axis(*a), axis(*b));
     let (at, room) = (axis(pin.position), GRID / 2);
-    // By how much the lower and the higher edge move.
-    let down = if at - room < low { at - GRID - low } else { 0 };
+    // By how much the lower and the higher edge move. Whole steps keep the pins there on the grid of the wires.
+    let steps = |by: Coord| (by + WIRES - 1).div_euclid(WIRES) * WIRES;
+    let down = if at - room < low {
+        -steps(low - (at - GRID))
+    } else {
+        0
+    };
     let up = if at + room > high {
-        at + GRID - high
+        steps(at + GRID - high)
     } else {
         0
     };
