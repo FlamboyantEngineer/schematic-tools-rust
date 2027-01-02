@@ -40,6 +40,9 @@ const CARDS: [&str; 23] = [
     ".temp",
 ];
 
+/// The functions of time that take the place of the DC value of a source in a transient. Noise and random values are added to it.
+const TIME_FUNCTIONS: [&str; 6] = ["SIN", "PULSE", "EXP", "PWL", "SFFM", "AM"];
+
 /// How ngspice reads models that were written for another simulator. KiCad has the same choice in its simulator.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Compatibility {
@@ -234,6 +237,140 @@ impl Deck {
             .find(|word| folded(word) == wanted)
     }
 
+    /// The line of an analysis with the nets and sources as the netlist names them. ngspice makes a net of its own for a name
+    /// that it does not know, and gives 0 as its result.
+    pub(crate) fn line_for(&self, analysis: &Analysis) -> Result<String, Error> {
+        let kind = analysis.kind();
+        let mut line = format!(".{}", kind.word());
+        for (i, word) in analysis.arguments().enumerate() {
+            let own = match (kind, i) {
+                (Kind::Noise | Kind::TransferFunction | Kind::Sensitivity, 0) => {
+                    self.output(word)?
+                }
+                (Kind::Noise | Kind::TransferFunction, 1) => {
+                    self.driver(word, &['V', 'I'], "source")?
+                }
+                (Kind::DcSweep, 0 | 4) if !word.eq_ignore_ascii_case(TEMPERATURE) => {
+                    self.driver(word, &['V', 'I', 'R'], "source or resistor")?
+                }
+                (Kind::PoleZero, 0..=3) => self.node(net_of(word).unwrap_or(word))?,
+                _ => word.to_owned(),
+            };
+            line.push(' ');
+            line.push_str(&own);
+        }
+        Ok(line)
+    }
+
+    /// The `v(out)`, `v(out,ref)` or `i(V1)` that an analysis looks at.
+    fn output(&self, word: &str) -> Result<String, Error> {
+        let call = word.split_once('(').and_then(|(function, inner)| {
+            Some((function.trim(), inner.trim_end().strip_suffix(')')?))
+        });
+        match call {
+            Some((v, nets)) if v.eq_ignore_ascii_case("v") => {
+                let nets = nets.split(',').map(|net| self.node(net.trim()));
+                Ok(format!(
+                    "v({})",
+                    nets.collect::<Result<Vec<_>, _>>()?.join(",")
+                ))
+            }
+            Some((i, source)) if i.eq_ignore_ascii_case("i") => {
+                let source = self.driver(source.trim(), &['V'], "voltage source")?;
+                Ok(format!("i({source})"))
+            }
+            _ => Ok(word.to_owned()),
+        }
+    }
+
+    fn node(&self, name: &str) -> Result<String, Error> {
+        if name == "0" || name.eq_ignore_ascii_case("gnd") {
+            return Ok(name.to_owned());
+        }
+        if let Some(net) = self.net(name) {
+            return Ok(net.to_owned());
+        }
+        // `x1.out` is a net inside of a subcircuit, and `q1#base` one inside of a part.
+        let inside = name
+            .split_once('.')
+            .and_then(|(part, net)| Some(format!("{}.{net}", self.element(part)?)));
+        inside
+            .or_else(|| name.contains('#').then(|| name.to_owned()))
+            .ok_or_else(|| Error::Analysis(format!("the circuit has no net {name}")))
+    }
+
+    /// An element with one of these letters. `what` says what was looked for.
+    fn driver(&self, name: &str, letters: &[char], what: &str) -> Result<String, Error> {
+        let own = self
+            .element(name)
+            .filter(|e| e.starts_with(|c: char| letters.contains(&c.to_ascii_uppercase())));
+        // `v.x1.v1` is a source inside of a subcircuit.
+        own.or_else(|| name.contains('.').then_some(name))
+            .map(str::to_owned)
+            .ok_or_else(|| Error::Analysis(format!("the circuit has no {what} {name}")))
+    }
+
+    /// The function of time, such as `SIN`, that a source follows in a transient. Its DC value has no effect there.
+    pub fn time_function(&self, name: &str) -> Option<&'static str> {
+        let line = self.lines.get(self.line_of(name)?)?;
+        let words = placed(line);
+        let mut behind = words.iter().skip(3).filter(|_| is_source(line));
+        behind.find_map(|(_, word)| {
+            let word = word.split('(').next()?.trim();
+            TIME_FUNCTIONS
+                .into_iter()
+                .find(|f| word.eq_ignore_ascii_case(f))
+        })
+    }
+
+    /// Why a source takes nothing from a new DC value in a transient, and what to change instead.
+    pub fn without_dc(&self, name: &str) -> Option<String> {
+        let function = self.time_function(name)?;
+        let line = self.lines.get(self.line_of(name)?)?;
+        let known = element::all().find(|e| {
+            line.to_ascii_uppercase().starts_with(e.device) && e.kind.eq_ignore_ascii_case(function)
+        });
+        let keys = known.into_iter().flat_map(|e| e.parameters);
+        let keys = keys.map(|p| p.key).filter(|k| {
+            !matches!(*k, "dc" | "ac" | "ph" | "pwl") && place_in_source(line, k).is_some()
+        });
+        let keys: Vec<String> = keys.map(|k| format!("{name}.{k}")).collect();
+        let instead = if keys.is_empty() {
+            format!("Give all of {function}(…) instead")
+        } else {
+            format!("Change {} or all of {function}(…) instead", keys.join(", "))
+        };
+        Some(format!(
+            "{name} follows its {function} function in a transient, where its DC value has no effect. {instead}"
+        ))
+    }
+
+    /// Why another value of this parameter of a source changes nothing outside of a transient, which alone follows its
+    /// function of time.
+    #[cfg(any(test, not(target_family = "wasm")))]
+    fn only_in_transient(&self, name: &str, parameter: &str) -> Option<String> {
+        let function = self.time_function(name)?;
+        let line = self.lines.get(self.line_of(name)?)?;
+        let is = |key: &str| parameter.eq_ignore_ascii_case(key);
+        if ["dc", "ac", "ph"].into_iter().any(is) {
+            return None;
+        }
+        place_in_source(line, parameter)?;
+        // Without a DC value the source has that of its function at the start.
+        let is_used = match function {
+            "PULSE" | "EXP" => is("y1"),
+            "SIN" => place_in_source(line, "phase").is_some(),
+            _ => true,
+        };
+        if is_used && place_in_source(line, "dc").is_none() {
+            return None;
+        }
+        Some(format!(
+            "{name}.{parameter} belongs to the {function} function of {name}, which only a transient follows. Change {name} \
+             for its DC value instead"
+        ))
+    }
+
     /// The mode in which ngspice reads the models of this netlist. `VSWITCH` and `ISWITCH` are models of PSpice, which
     /// ngspice knows in its modes for PSpice only.
     pub fn compatibility(&self, wanted: Compatibility) -> Compatibility {
@@ -255,7 +392,8 @@ impl Deck {
         }
     }
 
-    /// What to know about a run with these changes: start values that it does not use, and another mode for its models.
+    /// What to know about a run with these changes: start values and values of sources that it does not use, and another mode
+    /// for its models.
     #[cfg(any(test, not(target_family = "wasm")))]
     pub(crate) fn advice(
         &self,
@@ -294,6 +432,20 @@ impl Deck {
                     ),
                 ));
             }
+        }
+        if analysis.kind() == Kind::Transient {
+            let of_dc = changes.iter().filter(|c| {
+                let parameter = c.parameter.as_deref();
+                parameter.is_none_or(|p| p.eq_ignore_ascii_case("dc"))
+                    && (is_plain(c.value.trim()) || number::schematic(&c.value).is_some())
+            });
+            let told = of_dc.filter_map(|c| self.without_dc(&c.name));
+            out.extend(told.map(|text| Diagnostic::warning(codes::NO_EFFECT, text)));
+        } else {
+            let told = changes
+                .iter()
+                .filter_map(|c| self.only_in_transient(&c.name, c.parameter.as_deref()?));
+            out.extend(told.map(|text| Diagnostic::warning(codes::NO_EFFECT, text)));
         }
         if self.compatibility(wanted) != wanted {
             out.push(Diagnostic::warning(
@@ -462,7 +614,8 @@ impl Deck {
     /// The netlist for one run: with the changes, and with what measures the currents and powers.
     ///
     /// # Errors
-    /// [`Error::Change`] for a change that does not fit the netlist.
+    /// [`Error::Change`] for a change that does not fit the netlist, and [`Error::Analysis`] for an analysis of a net or
+    /// source that is not there.
     pub fn text(
         &self,
         analysis: &Analysis,
@@ -494,7 +647,7 @@ impl Deck {
         for line in lines
             .into_iter()
             .chain(own)
-            .chain([".save all".to_owned(), analysis.to_string()])
+            .chain([".save all".to_owned(), self.line_for(analysis)?])
         {
             out.push_str(&line);
             out.push('\n');
@@ -1403,6 +1556,113 @@ R9 a b 1
         assert!(said(".tran 1u 1m", &[coil]).contains("values of C1, L1 are"));
         assert_eq!(said(".tran 1u 1m uic", &[]), "");
         assert_eq!(said(".ac dec 2 10 1k", &[]), "");
+    }
+
+    #[test]
+    fn an_analysis_names_the_nets_and_sources_of_the_netlist() {
+        let deck = deck(
+            "VBT1 /in 0 1\nR1 /in Net-_C1-Pad1_ 1k\nR2 Net-_C1-Pad1_ 0 1k\nXU1 /in 0 amp\nV1 /b 0 1",
+        )
+        .unwrap();
+        let line = |text: &str| {
+            let line = deck.line_for(&text.parse().unwrap());
+            line.map_err(|e| e.to_string())
+        };
+        for (asked, given) in [
+            (".tf V(net-(C1-Pad1)) BT1", ".tf v(Net-_C1-Pad1_) VBT1"),
+            (".sens v(Net-(C1-Pad1), /IN)", ".sens v(Net-_C1-Pad1_,/in)"),
+            (".tf i(BT1) V1", ".tf i(VBT1) V1"),
+            (
+                ".noise v(/in,0) bt1 dec 10 1 1k",
+                ".noise v(/in,0) VBT1 dec 10 1 1k",
+            ),
+            (
+                ".pz /in GND V(Net-(C1-Pad1)) 0 vol pz",
+                ".pz /in GND Net-_C1-Pad1_ 0 vol pz",
+            ),
+            (".dc BT1 0 5 1 temp 0 50 25", ".dc VBT1 0 5 1 temp 0 50 25"),
+            (".dc R1 1k 2k 500", ".dc R1 1k 2k 500"),
+            (".sens v(U1.mid)", ".sens v(XU1.mid)"),
+            (".tran 1u {2 * 1m} uic", ".tran 1u {2 * 1m} uic"),
+            (".op", ".op"),
+        ] {
+            assert_eq!(line(asked).as_deref(), Ok(given));
+        }
+        for (asked, says) in [
+            (".tf v(/typo) V1", "no net /typo"),
+            (".tf v(/in) V9", "no source V9"),
+            (".tf v(/in) R1", "no source R1"),
+            (".pz /in 0 /typo 0 vol pz", "no net /typo"),
+            (".dc BT2 0 5 1", "no source or resistor BT2"),
+            (".dc V1 0 5 1 BT2 0 5 1", "no source or resistor BT2"),
+        ] {
+            assert!(line(asked).unwrap_err().contains(says), "{asked}");
+        }
+    }
+
+    #[test]
+    fn a_dc_value_that_a_transient_does_not_use_is_told() {
+        let deck = deck(
+            "V1 a 0 DC 0 SIN( 0 1 1k ) AC 1\nV2 b 0 5\nVU3 c 0 PWL(0 0 1m 1)\nR1 a b 1k\nV4 d 0 0 PULSE (0 5 0)",
+        )
+        .unwrap();
+        let said = |line: &str, change: Change| {
+            let all = deck.advice(&line.parse().unwrap(), &[change], Compatibility::Ngspice);
+            all.iter().map(|n| n.message.clone()).collect::<String>()
+        };
+        let sine = said(".tran 1u 1m", change("V1", None, "5"));
+        assert!(
+            sine.starts_with("V1 follows its SIN") && sine.contains("Change V1.ampl, V1.f or"),
+            "{sine}"
+        );
+        assert!(said(".tran 1u 1m", change("V1", Some("dc"), "5")).contains("V1 follows"));
+        assert!(said(".tran 1u 1m", change("V4", None, "5")).contains("V4 follows its PULSE"));
+        let pairs = said(".tran 1u 1m", change("U3", None, "5"));
+        assert!(pairs.contains("Give all of PWL(…) instead"), "{pairs}");
+        for (line, change) in [
+            (".tran 1u 1m", change("V1", Some("ampl"), "5")),
+            (".tran 1u 1m", change("V1", None, "SIN(0 5 1k)")),
+            (".tran 1u 1m", change("V2", None, "6")),
+            (".tran 1u 1m", change("R1", None, "2k")),
+            (".ac dec 2 10 1k", change("V1", None, "5")),
+        ] {
+            assert_eq!(said(line, change), "");
+        }
+    }
+
+    #[test]
+    fn a_value_that_only_a_transient_uses_is_told() {
+        let deck = deck(
+            "V1 a 0 DC 0 SIN( 0 1 1k ) AC 1\nV2 b 0 PULSE(0 5 0 1n 1n 1m 2m)\nV3 c 0 SIN(0 1 1k)\n\
+             V4 d 0 SIN(0 1 1k 0 0 90)\nR1 a b 1k",
+        )
+        .unwrap();
+        let said = |line: &str, name: &str, parameter: &str| {
+            let change = change(name, Some(parameter), "5");
+            let all = deck.advice(&line.parse().unwrap(), &[change], Compatibility::Ngspice);
+            all.iter().map(|n| n.message.clone()).collect::<String>()
+        };
+        for (line, name, parameter) in [
+            (".op", "V1", "ampl"),
+            (".ac dec 2 10 1k", "V1", "F"),
+            (".tf v(a) V1", "V2", "y2"),
+            (".op", "V3", "ampl"),
+        ] {
+            let text = said(line, name, parameter);
+            let begin = format!("{name}.{parameter} belongs to the ");
+            assert!(text.starts_with(&begin), "{line}: {text}");
+            assert!(text.contains(&format!("Change {name} for its DC value")));
+        }
+        for (line, name, parameter) in [
+            (".tran 1u 1m", "V1", "ampl"),
+            (".op", "V1", "dc"),
+            (".ac dec 2 10 1k", "V1", "ac"),
+            // ngspice takes the value of the function at the start where a source has no DC value.
+            (".op", "V2", "y1"),
+            (".op", "V4", "ampl"),
+        ] {
+            assert_eq!(said(line, name, parameter), "", "{line} {name}");
+        }
     }
 
     #[test]

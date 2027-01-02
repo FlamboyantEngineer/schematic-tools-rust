@@ -713,7 +713,8 @@ fn read_current_switch(formula: &str) -> Option<Vec<(&'static str, &str)>> {
 
 /// A number as SPICE or a schematic has it, or a `.param` or expression in braces.
 fn is_number(text: &str) -> bool {
-    let is_name = text.starts_with('{') && text.ends_with('}') && text.len() > 2;
+    let is_within = |open, close| text.starts_with(open) && text.ends_with(close);
+    let is_name = text.len() > 2 && (is_within('{', '}') || is_within('\'', '\''));
     is_name || number::parse(text).is_some() || number::schematic(text).is_some()
 }
 

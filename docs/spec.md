@@ -160,6 +160,7 @@ description from `SchSymbol::description` of `ecad-model`; an empty one or `~` d
 - `add_pins` and a new `side` use the next free place on that side, or `at` in millimetres. At a
   free place a pin is as long as its neighbours there, so it ends on the body, and as far from the last
   one as the closest two pins on that side are from each other, 2.54 mm when there are less than two.
+  When the other pins end on the 1.27 mm grid of wires, a new one is made long enough to end on it too.
 - The body grows when a pin needs room. Pins on an edge that moves go with it, with a warning, and
   so do visible fields beyond it. Units with the same body grow alike.
 - `remove_shapes` takes out shapes before all else, and `add_shapes` draws the graphics of

@@ -526,3 +526,52 @@ fn switches_switch() {
         }
     }
 }
+
+#[test]
+#[ignore = "needs ngspice"]
+fn an_analysis_takes_the_names_of_the_schematic() {
+    let divider = "VBT1 /in 0 1\nR1 /in Net-_C1-Pad1_ 1k\nR2 Net-_C1-Pad1_ 0 1k\n";
+    let job = |lines: &[&str]| Job {
+        analyses: analyses(lines),
+        ..Job::default()
+    };
+    let names = job(&[".tf v(Net-(C1-Pad1)) BT1", ".dc BT1 0 5 1"]);
+    let all = program().run(&deck(divider), &names, &|| false).unwrap();
+    let [tf, dc] = all.runs.as_slice() else {
+        panic!("{all:?}")
+    };
+    assert!(near(of(tf, "transfer_function").real[0], 0.5, 1e-3));
+    assert_eq!(of(dc, "V(/in)").real.last(), Some(&5.0));
+    // ngspice itself gives 0 for it.
+    let typo = job(&[".op", ".noise v(/typo) BT1 dec 1 1 10"]);
+    let got = program().run(&deck(divider), &typo, &|| false);
+    assert!(
+        matches!(&got, Err(Error::Analysis(why)) if why.contains("no net /typo")),
+        "{got:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs ngspice"]
+fn a_source_that_follows_the_time_has_no_use_for_its_dc_value() {
+    for function in [
+        "SIN(0 1 1k)",
+        "PULSE(0 1 0 1n 1n 1m 2m)",
+        "EXP(0 1 0 1m 5m 1m)",
+        "PWL(0 0 1m 1)",
+        "SFFM(0 1 10k 5 1k)",
+    ] {
+        let netlist = format!("V1 a 0 DC 0 {function}\nR1 a 0 1k\n");
+        let value = |value: &str| {
+            let changes = vec![Change {
+                name: "V1".into(),
+                parameter: None,
+                value: value.into(),
+            }];
+            at(&netlist, ".tran 1u 1m", changes, 0.25e-3)
+        };
+        let ((low, told), (high, _)) = (value("1"), value("5"));
+        assert!(near(low, high, 1e-6), "{function}: {low} {high}");
+        assert!(told.contains("V1 follows its"), "{function}: {told}");
+    }
+}
